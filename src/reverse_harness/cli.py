@@ -155,6 +155,60 @@ def dna():
     from reverse_harness.dna import list_archetypes
     list_archetypes()
 
+
+@app.command("index-prompts")
+def index_prompts(
+    wiki_dir: Optional[Path] = typer.Option(None, "--wiki-dir", help="Path to Fleet wiki targets directory"),
+    raw_dir: Optional[Path] = typer.Option(None, "--raw-dir", help="Path to reverse-harness raw/ directory"),
+):
+    """Builds the hybrid SQLite + sqlite-vec prompt-composer index from all live behavioral_journey_v2 targets."""
+    from reverse_harness.prompt_composer import index_behavioral_profiles
+
+    w_dir = wiki_dir or DEFAULT_FLEET_WIKI_DIR
+    r_dir = raw_dir or DEFAULT_RAW_DIR
+    console.print(f"[bold cyan]Indexing live behavioral_journey_v2 targets from:[/bold cyan] [green]{w_dir}[/green]")
+    stats = index_behavioral_profiles(wiki_targets_dir=w_dir, raw_dir=r_dir)
+    console.print(
+        f"[bold green]✓ Prompt composer index ready![/bold green] "
+        f"Indexed: [bold]{stats['indexed']}[/bold] live targets "
+        f"(light={stats['light']}, dark={stats['dark']}) | Skipped blocked: {stats['skipped_blocked']}"
+    )
+
+
+@app.command("compose")
+def compose(
+    brief: str = typer.Argument(..., help="Natural-language app/UI brief (e.g. 'cool, modern, light, motion hero app for my design studio')"),
+    stack: Optional[str] = typer.Option(None, "--stack", "-s", help="Optional target frontend stack (default: stack-agnostic)"),
+    top_k: int = typer.Option(4, "--top-k", "-k", min=1, help="Number of verified live reference targets to retrieve"),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional path to write the composed Markdown prompt"),
+    as_json: bool = typer.Option(False, "--json", help="Output structured JSON instead of Markdown"),
+):
+    """Synthesizes a grounded, zero-AI-slop Master Generation Prompt from the verified live behavioral catalog."""
+    import json as _json
+    import sqlite3 as _sqlite3
+    from reverse_harness.prompt_composer import compose_master_prompt
+
+    try:
+        res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k)
+    except (FileNotFoundError, ValueError, RuntimeError, _sqlite3.Error) as exc:
+        Console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    val = res["validation"]
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(_json.dumps(res, indent=2) if as_json else res["markdown"], encoding="utf-8")
+        console.print(
+            f"[bold green]✓ Wrote composed prompt to:[/bold green] {out} "
+            f"(lines={val['line_count']}, refs={val['reference_count']}, valid={val['ok']})"
+        )
+    elif as_json:
+        print(_json.dumps(res, indent=2))
+    else:
+        print(res["markdown"])
+    if not val["ok"]:
+        Console(stderr=True).print(f"[bold red]Validation issues:[/bold red] {val['issues']}")
+        raise typer.Exit(code=1)
+
 @app.command()
 def scaffold(
     name: str = typer.Argument(..., help="New application repository name (e.g. 'aura-studio')"),
