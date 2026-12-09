@@ -185,11 +185,12 @@ def compose(
 ):
     """Synthesizes a grounded, zero-AI-slop Master Generation Prompt from the verified live behavioral catalog."""
     import json as _json
+    import sqlite3 as _sqlite3
     from reverse_harness.prompt_composer import compose_master_prompt
 
     try:
         res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, _sqlite3.Error) as exc:
         Console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
     val = res["validation"]

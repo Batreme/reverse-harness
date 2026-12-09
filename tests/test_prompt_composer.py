@@ -208,11 +208,18 @@ class TestUIPromptComposer(unittest.TestCase):
         self.assertNotIn("-.035", p_calm)
         self.assertEqual(_sanitize_css_length("56px", min_px=12.0, max_px=32.0, fallback="24px"), "24px")
 
-        # F10/F11/R2-5: Ease-in rejected for reveals; H2 weight <= H1 weight; <36px eyebrow H1 gets display floor >=56px
-        prim, rev = _classify_beziers(["cubic-bezier(.4,0,1,1)", "cubic-bezier(0.22, 1, 0.36, 1)"])
+        # F10/F11/R2-5/R3-3: Ease-in & negative-y overshoot rejected for reveals; H2 floor >=28px & weight <= H1; <36px eyebrow H1 gets display floor >=56px
+        prim, rev = _classify_beziers(["cubic-bezier(.4,0,1,1)", "cubic-bezier(0.34, -0.5, 0.64, 1.4)", "cubic-bezier(0.22, 1, 0.36, 1)"])
         self.assertEqual(rev, "cubic-bezier(0.22, 1, 0.36, 1)")
+        prim_ov, rev_ov = _classify_beziers(["cubic-bezier(0.34, -0.5, 0.64, 1.4)"], allow_overshoot=False)
+        self.assertNotIn("-0.5", prim_ov)
+        self.assertNotIn("-0.5", rev_ov)
+        # R3-1/R4-1: Luxury/editorial mood elevates plain sans scraped font on ecommerce to Instrument Serif
+        lux_disp = _sanitize_font_stack("PP Neue Montreal", "display", vertical="ecommerce", mood_keywords=["luxury", "editorial"])
+        self.assertIn("Instrument Serif", lux_disp)
         h1, h2, _ = _normalize_type_scales("font-size: 12px; font-weight: 500", "font-size: 40px; font-weight: 900", "font-size: 16px")
         self.assertIn("font-weight: 500", h2)
+        self.assertIn("clamp(28px,", h2)
         self.assertIn("68px", h1)
 
         # S10/N7/F14: Sanitizer removes brand without mangling user brief words; dynamic fence

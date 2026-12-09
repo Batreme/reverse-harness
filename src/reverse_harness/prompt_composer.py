@@ -583,7 +583,7 @@ def _sanitize_font_stack(
             low = PROPRIETARY_FONT_MAP[low]
         if low in KNOWN_FONT_FALLBACKS:
             # If brief explicitly asks for luxury/editorial serif on ecommerce/fashion and scraped font is plain sans, elevate display
-            if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion") and "serif" not in KNOWN_FONT_FALLBACKS[low]:
+            if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion") and "serif" not in KNOWN_FONT_FALLBACKS[low].replace("sans-serif", ""):
                 return v_defaults["display"]
             return KNOWN_FONT_FALLBACKS[low]
         if role == "mono" or "mono" in low or "code" in low:
@@ -639,7 +639,7 @@ def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str
     body_px = _parse_px_size(body_raw) or 16.0
 
     body_px = max(14.0, min(20.0, body_px))
-    h2_px = max(32.0, min(56.0, raw_h2 if raw_h2 >= 24.0 else 36.0))
+    h2_px = max(36.0, min(56.0, raw_h2 if raw_h2 >= 28.0 else 36.0))
     h1_px = max(56.0, h2_px + 18.0, min(112.0, raw_h1 if raw_h1 >= 36.0 else 68.0))
 
     def _extract_weight(raw: str, default: int) -> int:
@@ -651,7 +651,7 @@ def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str
     body_w = _extract_weight(body_raw, 400)
 
     h1_min = max(32, int(round(h1_px * 0.55)))
-    h2_min = max(22, int(round(h2_px * 0.65)))
+    h2_min = max(28, int(round(h2_px * 0.65)))
     h1_out = f"`clamp({h1_min}px, 5.2vw, {int(round(h1_px))}px)`, `line-height: 1.04`, `font-weight: {h1_w}`, `letter-spacing: -0.03em`"
     h2_out = f"`clamp({h2_min}px, 3vw, {int(round(h2_px))}px)`, `line-height: 1.15`, `font-weight: {h2_w}`, `letter-spacing: -0.015em`"
     body_out = f"`{int(round(body_px))}px`, `line-height: 1.55`, `font-weight: {body_w}`, measure `56ch`–`68ch`"
@@ -715,7 +715,7 @@ def extract_target_profile(
     if beh_path.exists():
         try:
             behavior = json.loads(beh_path.read_text(encoding="utf-8", errors="ignore"))
-        except Exception:
+        except (OSError, ValueError):
             behavior = {}
 
     arch_m = re.search(r'^archetype:\s*"([^"]+)"', fm, re.M)
@@ -1540,7 +1540,8 @@ def compose_master_prompt(
                 continue
             seen_hover_roles.add(role_label)
             dur = _clean_css_list(hd.get("duration", "0.25s"))
-            ease = _clean_css_list(hd.get("easing", primary_bezier))
+            raw_ease = _clean_css_list(hd.get("easing", primary_bezier))
+            ease = primary_bezier if raw_ease.lower() in ("ease", "ease-in", "ease-out", "ease-in-out", "linear", "") else raw_ease
             hover_specs.append(
                 f"  - **{role_label}**: Animate `{', '.join(props_list)}` over `{dur}` using `{ease}` (zero layout shift)."
             )
