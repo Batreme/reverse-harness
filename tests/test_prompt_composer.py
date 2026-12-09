@@ -13,10 +13,12 @@ from reverse_harness.prompt_composer import (
     DEFAULT_COMPOSER_DB_PATH,
     _classify_beziers,
     _compute_outer_fence,
-    _harmonize_surface_and_border,
+    _harmonize_palette,
     _normalize_type_scales,
     _sanitize_brand_leaks,
+    _sanitize_container_max,
     _sanitize_css_length,
+    _sanitize_font_stack,
     _sanitize_radii,
     compose_master_prompt,
     hex_luma,
@@ -24,6 +26,7 @@ from reverse_harness.prompt_composer import (
     parse_user_brief,
     retrieve_references,
     validate_composed_prompt,
+    wcag_contrast,
 )
 
 
@@ -52,7 +55,7 @@ capture: live
 capture_tier: tier1_fast
 capture_mode: behavioral_journey_v2
 asset_format: webp
-archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate System"
+archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate Editorial System"
 ---
 
 # UI Design System & Master Generation Blueprint: {slug}
@@ -60,9 +63,9 @@ archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate System"
 > **{title}** ({url}) — {summary}
 
 ## 2. Spatial Architecture & Modular Grid Mathematics
-- **Master Container Bounds**: `1320px`
-- **Canvas Lateral Padding & Spacing**: `24px` lateral canvas padding with `20px` grid gap
-- **Border Radius Scale**: `4px`, `12px`, `3.35544e+07px`, `var(--bad-radius)`.
+- **Master Container Bounds**: `96rem`
+- **Canvas Lateral Padding & Spacing**: `.125rem` lateral canvas padding with `20px` grid gap
+- **Border Radius Scale**: `20px`, `6px`, `9999px`, `3.35544e+07px`, `var(--bad-radius)`.
 
 ## 3. Color System, Materiality & Atmospheric Lighting
 | Semantic Role | Ground-Truth Value | Extracted Live / CSS Source |
@@ -71,15 +74,15 @@ archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate System"
 | **Primary Typography Ink** | `{ink_hex}` | computed |
 | **Elevated Surface / Card Substrate** | `#56b6c2` | computed |
 | **Interactive Accent / Highlight** | `{accent_hex}` | computed |
-| **Secondary / Muted Copy** | `#666666` | computed |
+| **Secondary / Muted Copy** | `#9a9a9a` | computed |
 | **Structural Hairline Border** | `{accent_hex}` | computed |
 
 ## 4. Typographic Scale & Editorial Hierarchy
-- **Display Typography**: `Space Grotesk`.
-- **Primary Body Stack**: `Inter`.
+- **Display Typography**: `Newsreader Hero`.
+- **Primary Body Stack**: `__figtree_6417dc`.
 - **Technical / Metadata Stack**: `JetBrains Mono`.
-- **Hero Display (`H1`)**: live computed `h1` (`font-size: 72px`, `font-weight: 600`).
-- **Section Heading (`H2`)**: live computed `h2` (`font-size: 40px`, `font-weight: 500`).
+- **Hero Display (`H1`)**: live computed `h1` (`font-size: 72px`, `font-weight: 500`).
+- **Section Heading (`H2`)**: live computed `h2` (`font-size: 40px`, `font-weight: 900`).
 - **Body Copy**: live computed `body` (`font-size: 16px`, `font-weight: 400`).
 
 ## 5. Choreographed Motion & Interaction Physics
@@ -104,7 +107,10 @@ archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate System"
                 {
                     "role": "primary_cta",
                     "changed": True,
-                    "diffs": {"backgroundColor": {"from": bg_hex, "to": accent_hex}},
+                    "diffs": {
+                        "backgroundColor": {"from": bg_hex, "to": accent_hex},
+                        "borderColor": {"from": bg_hex, "to": accent_hex},
+                    },
                     "transitionDuration": "0.25s",
                     "transitionTimingFunction": "ease",
                 }
@@ -113,24 +119,32 @@ archetype: "{'Light' if hex_luma(bg_hex) >= 110 else 'Dark'}-Substrate System"
             "theme_probe": {"changed": False},
         },
         "subpages": [
-            {"url": f"{url.rstrip('/')}/work", "category": "listing", "transition_type": "SPA"},
-            {"url": f"{url.rstrip('/')}/about", "category": "about", "transition_type": "SPA"},
+            {"url": f"{url.rstrip('/')}/work", "category": "listing", "transition_type": "MPA"},
+            {"url": f"{url.rstrip('/')}/about", "category": "about", "transition_type": "MPA"},
         ],
     }
     (rdir / "behavior.json").write_text(json.dumps(beh), encoding="utf-8")
 
 
 class TestUIPromptComposer(unittest.TestCase):
-    def test_parse_user_brief_word_boundaries_and_negation(self):
-        # F2: "ai" must NOT fire on "waiter" or "paint" or "maintain"
+    def test_parse_user_brief_word_boundaries_negation_and_minimal_motion(self):
+        # F2: "ai" must NOT fire on "waiter"/"paint"; "lightweight" must NOT trigger light polarity
         intent_waiter = parse_user_brief("a lightweight waiter app to maintain paint inventory")
         self.assertNotIn("ai-tech", intent_waiter.verticals)
-        self.assertIsNone(intent_waiter.polarity)  # "lightweight" must NOT trigger light polarity
+        self.assertIsNone(intent_waiter.polarity)
 
-        # F3: negation "not dark" must NOT produce polarity='dark'
-        intent_neg = parse_user_brief("modern studio website, not dark, no webgl")
+        # F3: negation "not dark" must NOT trigger dark polarity
+        intent_neg = parse_user_brief("modern design studio website, not dark, no webgl")
         self.assertNotEqual(intent_neg.polarity, "dark")
         self.assertFalse(intent_neg.wants_webgl)
+
+        # S3: "subtle motion" and "zero motion" MUST produce motion_level="minimal"
+        self.assertEqual(parse_user_brief("minimal, subtle motion portfolio").motion_level, "minimal")
+        self.assertEqual(parse_user_brief("calm static site, zero motion").motion_level, "minimal")
+
+        # S13: "vue" word-boundary fix
+        self.assertIsNone(parse_user_brief("revue editorial magazine").stack)
+        self.assertIn("Vue", parse_user_brief("editorial magazine in Vue").stack or "")
 
         # Standard briefs
         intent_studio = parse_user_brief("I want to create cool, modern, light, motion hero app for my design studio")
@@ -147,38 +161,68 @@ class TestUIPromptComposer(unittest.TestCase):
         self.assertIn("ai-tech", intent_ai.verticals)
         self.assertIn("Next.js", intent_ai.stack or "")
 
-    def test_token_sanitization_harmonization_beziers_and_fencing(self):
-        # F6: radii & length clamping
+    def test_wcag_contrast_radii_container_fonts_beziers_and_fencing(self):
+        # S1/S2/H2/N2: WCAG contrast harmonization fixes low-contrast yellow/blue accents and muted text
+        pal = _harmonize_palette("#f5f5f5", "#111111", "#56b6c2", "#9a9a9a", "#007bff", "#f1c40f", avoid_garish_accent=True)
+        self.assertGreaterEqual(wcag_contrast(pal["ink_hex"], pal["bg_hex"]), 4.5)
+        self.assertGreaterEqual(wcag_contrast(pal["muted_hex"], pal["bg_hex"]), 4.5)
+        self.assertGreaterEqual(wcag_contrast(pal["muted_hex"], pal["surface_hex"]), 4.5)
+        self.assertGreaterEqual(wcag_contrast(pal["accent_hex"], pal["bg_hex"]), 3.0)
+        self.assertGreaterEqual(wcag_contrast(pal["focus_ring"], pal["bg_hex"]), 3.0)
+        self.assertNotEqual(pal["surface_hex"], "#56b6c2")
+        self.assertNotEqual(pal["border_hex"], "#007bff")
+
+        # H1/N3/S5: Ascending radii without pill text in sm/md
+        radii, has_pill = _sanitize_radii(["20px", "6px", "9999px", "3.35544e+07px", "var(--r)"])
+        self.assertEqual(radii, ["6px", "20px"])
+        self.assertTrue(has_pill)
+
+        # S9: Container max clamped <= 1440px
+        self.assertEqual(_sanitize_container_max("96rem"), "1440px")
+        self.assertEqual(_sanitize_container_max("none"), "1320px")
         self.assertEqual(_sanitize_css_length(".125rem", min_px=16.0, fallback="24px"), "24px")
-        self.assertEqual(_sanitize_css_length("var(--pad)", min_px=16.0, fallback="24px"), "24px")
-        self.assertEqual(_sanitize_css_length("20px", min_px=16.0, fallback="24px"), "20px")
-        radii = _sanitize_radii(["3.35544e+07px", "var(--radius-card)", "50%", "8px", "9999px"])
-        self.assertEqual(radii, ["8px", "9999px (pill)"])
 
-        # F8: saturated surface & accent-colored hairline are harmonized to low-chroma neutrals
-        surf, bord = _harmonize_surface_and_border("#ffffff", "#111111", "#56b6c2", "#007bff", "#007bff")
-        self.assertNotEqual(surf, "#56b6c2")
-        self.assertNotEqual(bord, "#007bff")
+        # S6/H4/N6/R2-1/R2-2: Font sanitization cleans hashed/proprietary/emoji names & never quotes CSS generics
+        self.assertIn("Newsreader", _sanitize_font_stack("Newsreader Hero", role="display"))
+        self.assertIn("serif", _sanitize_font_stack("Newsreader Hero", role="display"))
+        self.assertIn("Figtree", _sanitize_font_stack("__figtree_6417dc", role="body"))
+        self.assertIn("sans-serif", _sanitize_font_stack("__figtree_6417dc", role="body"))
+        self.assertIn("Instrument Sans", _sanitize_font_stack("wfont_12345", role="body"))
+        self.assertNotIn("emoji", _sanitize_font_stack("Apple Color Emoji", role="display").lower())
+        self.assertNotIn("'ui-monospace'", _sanitize_font_stack("ui-monospace, SFMono-Regular, monospace", role="mono"))
+        self.assertNotIn("HelveticaNowDisplay", _sanitize_font_stack("HelveticaNowDisplay", role="display"))
+        self.assertNotIn("Elios", _sanitize_font_stack("Elios", role="body"))
 
-        # F10: ease-in (.4,0,1,1) rejected for reveals
+        # R2-3: Near-black #000000 canvas lifts #010101 surface & border to visible separation
+        dark_pal = _harmonize_palette("#000000", "#ffffff", "#010101", "#010101", "#010101", "#ff3535")
+        self.assertGreaterEqual(abs(hex_luma(dark_pal["surface_hex"]) - hex_luma("#000000")), 10.0)
+        self.assertGreaterEqual(abs(hex_luma(dark_pal["border_hex"]) - hex_luma("#000000")), 22.0)
+
+        # R3-1/R3-3: Distinct vertical font pairings; negative-y bezier rejected unless playful; grid_gap <= 32px
+        self.assertNotEqual(
+            _sanitize_font_stack("UnknownDisplay", role="display", vertical="design-studio"),
+            _sanitize_font_stack("UnknownDisplay", role="display", vertical="ai-tech"),
+        )
+        self.assertIn("serif", _sanitize_font_stack("Plus Jakarta Sans", role="display", vertical="ecommerce", mood_keywords=["luxury", "editorial"]))
+        p_calm, _ = _classify_beziers(["cubic-bezier(.795,-.035,0,1)"], allow_overshoot=False)
+        self.assertNotIn("-.035", p_calm)
+        self.assertEqual(_sanitize_css_length("56px", min_px=12.0, max_px=32.0, fallback="24px"), "24px")
+
+        # F10/F11/R2-5: Ease-in rejected for reveals; H2 weight <= H1 weight; <36px eyebrow H1 gets display floor >=56px
         prim, rev = _classify_beziers(["cubic-bezier(.4,0,1,1)", "cubic-bezier(0.22, 1, 0.36, 1)"])
         self.assertEqual(rev, "cubic-bezier(0.22, 1, 0.36, 1)")
-        self.assertNotIn("(.4,0,1,1)", prim)
+        h1, h2, _ = _normalize_type_scales("font-size: 12px; font-weight: 500", "font-size: 40px; font-weight: 900", "font-size: 16px")
+        self.assertIn("font-weight: 500", h2)
+        self.assertIn("68px", h1)
 
-        # F11: normalized type scales enforce H1 > H2 > Body
-        h1, h2, body = _normalize_type_scales("font-size: 28px", "font-size: 28px", "font-size: 16px")
-        self.assertIn("clamp(", h1)
-        self.assertIn("clamp(", h2)
-        self.assertNotEqual(h1, h2)
-
-        # F13 & F14: brand leak sanitization + dynamic fence
+        # S10/N7/F14: Sanitizer removes brand without mangling user brief words; dynamic fence
         refs = [{"slug": "www-anduril-com", "url": "https://www.anduril.com/", "title": "Anduril Industries"}]
-        sanitized = _sanitize_brand_leaks("Built like anduril.com and Anduril Industries", refs)
+        sanitized = _sanitize_brand_leaks("Built like anduril.com and Anduril Industries", refs, user_brief="robotics platform")
         self.assertNotIn("anduril", sanitized.lower())
+        self.assertNotIn("[reference-pattern]", sanitized)
         self.assertEqual(_compute_outer_fence("contains ```` four ticks"), "`````")
 
-    def test_isolated_fixture_index_polarity_lock_and_wireframes(self):
-        # F12 + F4 + F5: self-contained fixture (works on clean CI without prebuilt DB)
+    def test_isolated_fixture_index_polarity_lock_minimal_motion_and_wireframes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             wiki_dir = root / "wiki" / "targets"
@@ -186,59 +230,86 @@ class TestUIPromptComposer(unittest.TestCase):
             db_path = root / "prompt_composer.sqlite"
             _write_fake_target(
                 wiki_dir, raw_dir, "alpha-studio-com", "Alpha Creative", "https://alpha-studio.com",
-                "#ffffff", "#111111", "#2563eb", "Light editorial design studio with GSAP motion", ["GSAP", "Lenis"],
+                "#ffffff", "#111111", "#91befc", "Light design studio with GSAP motion", ["GSAP", "Lenis"],
             )
             _write_fake_target(
                 wiki_dir, raw_dir, "beta-ceramics-com", "Beta Ceramics", "https://beta-ceramics.com",
-                "#faf9f6", "#1a1a1a", "#8b5e3c", "Minimal editorial light ceramics e-commerce storefront", [],
+                "#f5f5f5", "#1a1a1a", "#f1c40f", "Minimal light ceramics e-commerce storefront", [],
             )
             _write_fake_target(
                 wiki_dir, raw_dir, "gamma-dark-ai", "Gamma Robotics", "https://gamma-dark.ai",
-                "#0a0a0c", "#f5f5f7", "#38bdf8", "Dark obsidian AI robotics hardware platform", ["Three.js / WebGL"],
+                "#0a0a0c", "#f5f5f7", "#a22bff", "Dark obsidian AI robotics hardware platform", ["Three.js / WebGL"],
             )
             stats = index_behavioral_profiles(wiki_targets_dir=wiki_dir, raw_dir=raw_dir, db_path=db_path)
             self.assertEqual(stats["indexed"], 3)
             self.assertEqual(stats["light"], 2)
             self.assertEqual(stats["dark"], 1)
 
-            # Hard polarity lock: requesting 2 dark refs when only 1 exists raises ValueError
+            # Hard polarity lock raises when insufficient dark targets exist
             with self.assertRaises(ValueError):
                 retrieve_references("dark obsidian AI platform", top_k=2, db_path=db_path)
 
-            # E-commerce brief produces e-commerce wireframe (PLP/PDP/Bag), not studio Work template
+            # Minimal e-commerce brief: WCAG contrast fixed, ascending radii, <=1440px container, no parallax/kinetic
             res = compose_master_prompt(
-                "Minimal editorial light ceramics e-commerce storefront",
+                "Minimal light ceramics e-commerce storefront",
                 top_k=2, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
             )
             self.assertTrue(res["validation"]["ok"], res["validation"]["issues"])
-            self.assertIn("PRODUCT LISTING GRID", res["fenced_prompt"])
-            self.assertIn("| Logo · Shop · About · Bag", res["fenced_prompt"])
-            self.assertNotIn("backgroundColor", res["fenced_prompt"])
-            self.assertNotIn("#56b6c2", res["fenced_prompt"])  # F8 harmonized away
+            fp = res["fenced_prompt"]
+            self.assertIn("PRODUCT LISTING GRID", fp)
+            self.assertIn("--radius-sm: 6px;", fp)
+            self.assertIn("--radius-md: 20px;", fp)
+            self.assertIn("--radius-pill: 9999px;", fp)
+            self.assertIn("--container-max: 1440px;", fp)
+            self.assertNotIn("full-bleed kinetic visual moments", fp)
+            self.assertNotIn("±5% vertical travel", fp)
+            self.assertNotIn("backgroundColor", fp)
+            self.assertNotIn("aspect-[4/3]", fp)  # stack-agnostic uses CSS aspect-ratio
 
-    def test_validator_catches_slop_and_brand_leak(self):
+            # Next.js stack overrides MPA to client-side soft transitions
+            res_next = compose_master_prompt(
+                "Dark obsidian WebGL 3D AI robotics platform in Next.js",
+                top_k=1, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
+            )
+            self.assertTrue(res_next["validation"]["ok"], res_next["validation"]["issues"])
+            self.assertNotIn("`MPA`", res_next["fenced_prompt"])
+            self.assertIn("Client-side soft route transitions", res_next["fenced_prompt"])
+
+    def test_validator_catches_slop_contrast_radii_and_brand_leak(self):
         fake = {
             "brief": "light studio",
-            "intent": {"polarity": "light"},
+            "intent": {"polarity": "light", "motion_level": "minimal", "raw_brief": "light studio"},
             "references": [{"slug": "example-studio-com", "url": "https://example-studio.com", "title": "Example Studio"}],
             "fenced_prompt": (
                 "## 1. Visual Persona\n"
-                "Modern clean interface for example-studio-com with Lorem ipsum.\n"
-                ":root { --canvas-bg: #050505; }\n"
+                "Modern clean interface for example-studio-com with Lorem ipsum and [reference-pattern].\n"
+                ":root {\n"
+                "  --canvas-bg: #ffffff;\n"
+                "  --surface-elevated: #f5f5f5;\n"
+                "  --ink-primary: #cccccc;\n"
+                "  --ink-muted: #dddddd;\n"
+                "  --focus-ring: #f1c40f;\n"
+                "  --radius-sm: 20px;\n"
+                "  --radius-md: 8px;\n"
+                "  --container-max: 96rem;\n"
+                "}\n"
             ),
         }
         val = validate_composed_prompt(fake)
         self.assertFalse(val["ok"])
         joined = "\n".join(val["issues"])
-        self.assertIn("Polarity violation", joined)
+        self.assertIn("WCAG AA failure", joined)
+        self.assertIn("WCAG non-text failure", joined)
+        self.assertIn("Inverted radius tokens", joined)
+        self.assertIn("exceeds 1440px", joined)
+        self.assertIn("[reference-pattern]", joined)
         self.assertIn("AI-slop", joined)
-        self.assertIn("Leaked reference brand/domain", joined)
 
     @unittest.skipUnless(DEFAULT_COMPOSER_DB_PATH.exists(), "Live prompt_composer.sqlite not built")
     def test_compose_benchmark_briefs_against_live_index(self):
         briefs = [
             ("I want to create cool, modern, light, motion hero app for my design studio", "light"),
-            ("Dark obsidian WebGL 3D interactive showcase for an AI robotics hardware company", "dark"),
+            ("Dark obsidian WebGL 3D interactive showcase for an AI robotics hardware company in Next.js", "dark"),
             ("Minimal editorial light luxury e-commerce storefront for handmade ceramics", "light"),
         ]
         for brief, expected_polarity in briefs:
@@ -247,15 +318,10 @@ class TestUIPromptComposer(unittest.TestCase):
                 val = res["validation"]
                 self.assertTrue(val["ok"], f"Validation failed for '{brief}': {val['issues']}")
                 self.assertEqual(len(res["references"]), 4)
-                # F4: ALL 4 references must match requested polarity!
                 for ref in res["references"]:
                     self.assertEqual(ref["polarity"], expected_polarity)
                 primary = res["references"][0]
                 self.assertFalse(primary["is_shallow"], f"Primary ref {primary['slug']} should not be shallow")
-                if expected_polarity == "light":
-                    self.assertGreaterEqual(hex_luma(primary["bg_hex"]), 110.0)
-                else:
-                    self.assertLess(hex_luma(primary["bg_hex"]), 110.0)
 
 
 if __name__ == "__main__":

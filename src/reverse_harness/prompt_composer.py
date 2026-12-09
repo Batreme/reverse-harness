@@ -5,11 +5,13 @@ Indexes all verified live `behavioral_journey_v2` target blueprints, `behavior.j
 telemetry, and `computed_styles.json` tokens into a hybrid SQLite + `sqlite-vec`
 profile store, retrieves the top-K matching real-world references for any natural-language
 user brief, and synthesizes a coherent, self-contained, zero-AI-slop Master Generation
-Prompt tailored to the user's app (with zero third-party brand/domain leakage).
+Prompt tailored to the user's app (with WCAG contrast verification and zero third-party
+brand/domain leakage).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -34,54 +36,56 @@ DEFAULT_PLAYBOOKS_DIR = DEFAULT_FLEET_WIKI_DIR.parent / "playbooks"
 
 _EMBED_MODEL: Optional[TextEmbedding] = None
 
-# Vertical keyword taxonomy (compiled with word-boundary regexes so "ai" never matches "waiter"/"paint")
+# Vertical keyword taxonomy (domain-specific phrases; compiled with word-boundary regexes)
 VERTICAL_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "design-studio": (
         "design studio", "creative studio", "brand studio", "branding studio", "digital studio",
-        "design agency", "creative agency", "brand agency", "studio", "identity", "art direction",
-        "typography", "graphic design", "motion design", "interaction design", "product design",
+        "design agency", "creative agency", "brand agency", "art direction", "branding",
+        "graphic design", "motion design", "interaction design", "product design", "web design",
+        "visual identity", "design practice",
     ),
     "agency": (
-        "agency", "digital agency", "creative agency", "branding", "consultancy", "collective",
-        "client work", "case study", "case studies", "selected work",
+        "agency", "digital agency", "creative agency", "consultancy", "collective",
+        "client work", "case study", "case studies", "selected work", "creative direction",
     ),
     "photography": (
         "photography", "photographer", "film", "cinema", "cinematography", "director",
-        "35mm", "editorial photo", "gallery", "visuals", "lookbook", "video production",
+        "35mm", "editorial photo", "photo gallery", "lookbook", "video production",
     ),
     "architecture": (
-        "architecture", "architect", "architectural", "interior", "spatial", "real estate",
-        "building", "residence", "property", "urban", "furniture", "industrial design",
+        "architecture", "architect", "architectural", "interior design", "spatial design",
+        "real estate", "residence", "urban", "furniture", "industrial design",
     ),
     "ecommerce": (
-        "ecommerce", "e-commerce", "shop", "store", "storefront", "product", "products", "catalog",
-        "boutique", "merch", "cart", "collection", "apparel", "jewelry", "skincare", "beverage", "ceramics",
+        "ecommerce", "e-commerce", "online store", "storefront", "shop", "boutique",
+        "product catalog", "merch", "cart", "apparel", "jewelry", "skincare", "beverage",
+        "ceramics", "pottery", "handmade", "goods", "homeware",
     ),
     "saas": (
         "saas", "platform", "software", "dashboard", "workflow", "workspace", "analytics",
-        "developer", "api", "cloud", "enterprise", "fintech", "productivity", "tool",
+        "developer", "api", "cloud", "enterprise", "fintech", "productivity",
     ),
     "ai-tech": (
-        "ai", "artificial intelligence", "llm", "agent", "autonomous", "robotics", "defense",
-        "aerospace", "hardware", "quantum", "machine learning", "neural", "tech", "web3", "crypto",
+        "ai", "artificial intelligence", "llm", "autonomous", "robotics", "defense",
+        "aerospace", "hardware", "quantum", "machine learning", "neural", "web3", "crypto",
     ),
     "portfolio": (
-        "portfolio", "personal site", "freelance", "creative developer", "engineer", "designer",
+        "portfolio", "personal site", "freelance", "creative developer", "creative engineer",
         "selected projects", "resume", "cv",
     ),
     "editorial": (
-        "editorial", "magazine", "journal", "publication", "news", "essay", "storytelling",
-        "archive", "culture", "book", "press",
+        "magazine", "journal", "publication", "newspaper", "essay", "storytelling",
+        "archive", "book", "press",
     ),
     "fashion": (
-        "fashion", "streetwear", "luxury", "couture", "runway", "garment", "clothing", "wear",
+        "fashion", "streetwear", "couture", "runway", "garment", "clothing", "eyewear",
     ),
     "food-hospitality": (
         "restaurant", "hotel", "hospitality", "cafe", "coffee", "wine", "bakery", "culinary",
-        "travel", "resort", "wellness", "spa",
+        "travel", "resort", "wellness", "spa", "pilates", "barre", "yoga",
     ),
     "culture-art": (
-        "museum", "exhibition", "art", "artist", "sculpture", "music", "band", "festival",
+        "museum", "exhibition", "artist", "sculpture", "music", "band", "festival",
         "theater", "concert", "nonprofit", "foundation",
     ),
 }
@@ -103,19 +107,20 @@ VERTICAL_LABELS: Dict[str, str] = {
 
 LIGHT_KEYWORDS = (
     "light", "light mode", "bright", "white", "off-white", "bone", "ivory", "paper",
-    "airy", "clean white", "light-substrate", "daylight", "minimal light", "alabaster",
+    "airy", "clean white", "light-substrate", "daylight", "alabaster",
 )
 DARK_KEYWORDS = (
     "dark", "dark mode", "obsidian", "noir", "black", "midnight", "pitch-black",
     "pitch black", "cyberpunk", "neon", "moody dark", "charcoal", "night",
 )
+# S3: Drop bare "motion"/"dynamic"/"scroll"/"animated" so "minimal/subtle/zero motion" isn't hijacked
 HIGH_MOTION_KEYWORDS = (
-    "motion", "motion hero", "kinetic", "animated", "animation", "gsap", "lenis",
-    "scroll", "scroll-driven", "parallax", "interactive hero", "fluid motion",
-    "choreographed", "3d", "webgl", "three.js", "shader", "dynamic",
+    "motion hero", "kinetic", "gsap", "lenis", "scroll-driven", "parallax",
+    "interactive hero", "fluid motion", "choreographed", "3d", "webgl", "three.js", "shader",
 )
-MINIMAL_MOTION_KEYWORDS = (
-    "minimal", "minimalist", "static", "no animation", "calm", "austere", "quiet", "zero motion", "still",
+MINIMAL_MOTION_PHRASES = (
+    "zero motion", "no motion", "no animation", "subtle motion", "minimal motion",
+    "minimalist", "minimal", "static", "calm", "austere", "quiet", "still",
 )
 WEBGL_KEYWORDS = (
     "webgl", "three.js", "threejs", "3d", "shader", "glsl", "canvas hero", "interactive 3d",
@@ -124,7 +129,7 @@ STACK_PATTERNS: List[Tuple[str, str]] = [
     (r"\bnext\.?js\b", "Next.js (App Router) + TypeScript + Tailwind CSS"),
     (r"\bastro\b", "Astro + TypeScript + Tailwind CSS"),
     (r"\bsvelte(?:kit)?\b", "SvelteKit + TypeScript + CSS Custom Properties"),
-    (r"\bvue|nuxt\b", "Nuxt / Vue 3 + TypeScript + Tailwind CSS"),
+    (r"\b(?:vue|nuxt)\b", "Nuxt / Vue 3 + TypeScript + Tailwind CSS"),
     (r"\breact\b", "React + TypeScript + Tailwind CSS"),
     (r"\bvanilla\s+(?:html|js)|plain\s+html\b", "Semantic HTML5 + Modern CSS + Vanilla ES2022 JS"),
 ]
@@ -143,6 +148,111 @@ COMMON_SLUG_WORDS = {
     "studio", "design", "agency", "digital", "creative", "works", "house", "group",
     "media", "labs", "world", "space", "cloud", "global", "interactive", "online",
     "about", "index", "store", "brand", "collective", "gallery", "project", "projects",
+    "luxury", "minimal", "editorial", "modern", "classic", "ceramics", "robotics",
+    "hardware", "platform", "software", "motion", "portfolio", "archive", "craft",
+}
+
+# Known open-source / Google Fonts / system stacks with safe CSS fallbacks (S6/H4/N6)
+KNOWN_FONT_FALLBACKS: Dict[str, str] = {
+    "inter": "'Inter', system-ui, -apple-system, sans-serif",
+    "inter tight": "'Inter Tight', system-ui, -apple-system, sans-serif",
+    "instrument sans": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+    "bricolage grotesque": "'Bricolage Grotesque', system-ui, sans-serif",
+    "familjen grotesk": "'Familjen Grotesk', system-ui, sans-serif",
+    "space grotesk": "'Space Grotesk', system-ui, -apple-system, sans-serif",
+    "plus jakarta sans": "'Plus Jakarta Sans', system-ui, -apple-system, sans-serif",
+    "dm sans": "'DM Sans', system-ui, -apple-system, sans-serif",
+    "archivo": "'Archivo', system-ui, -apple-system, sans-serif",
+    "manrope": "'Manrope', system-ui, -apple-system, sans-serif",
+    "syne": "'Syne', system-ui, sans-serif",
+    "sora": "'Sora', system-ui, sans-serif",
+    "figtree": "'Figtree', system-ui, -apple-system, sans-serif",
+    "work sans": "'Work Sans', system-ui, -apple-system, sans-serif",
+    "open sans": "'Open Sans', system-ui, -apple-system, sans-serif",
+    "montserrat": "'Montserrat', system-ui, sans-serif",
+    "outfit": "'Outfit', system-ui, sans-serif",
+    "newsreader": "'Newsreader', Georgia, 'Times New Roman', serif",
+    "playfair display": "'Playfair Display', Georgia, serif",
+    "cormorant garamond": "'Cormorant Garamond', Georgia, serif",
+    "instrument serif": "'Instrument Serif', Georgia, serif",
+    "fraunces": "'Fraunces', Georgia, serif",
+    "libre baskerville": "'Libre Baskerville', Georgia, serif",
+    "jetbrains mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+    "ibm plex mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    "space mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
+    "fira code": "'Fira Code', ui-monospace, SFMono-Regular, monospace",
+    "martian mono": "'Martian Mono', ui-monospace, SFMono-Regular, monospace",
+    "sfmono-regular": "ui-monospace, SFMono-Regular, Menlo, monospace",
+}
+
+VERTICAL_DEFAULT_FONTS: Dict[str, Dict[str, str]] = {
+    "design-studio": {
+        "display": "'Bricolage Grotesque', system-ui, sans-serif",
+        "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "agency": {
+        "display": "'Familjen Grotesk', system-ui, sans-serif",
+        "body": "'DM Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "ai-tech": {
+        "display": "'Archivo', system-ui, sans-serif",
+        "body": "'Inter Tight', system-ui, -apple-system, sans-serif",
+        "mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "saas": {
+        "display": "'Sora', system-ui, sans-serif",
+        "body": "'Manrope', system-ui, -apple-system, sans-serif",
+        "mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "ecommerce": {
+        "display": "'Instrument Serif', Georgia, serif",
+        "body": "'DM Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "fashion": {
+        "display": "'Cormorant Garamond', Georgia, serif",
+        "body": "'Plus Jakarta Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "photography": {
+        "display": "'Fraunces', Georgia, serif",
+        "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "architecture": {
+        "display": "'Newsreader', Georgia, 'Times New Roman', serif",
+        "body": "'Work Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+}
+
+PROPRIETARY_FONT_MAP: Dict[str, str] = {
+    "newsreader hero": "newsreader",
+    "brandontext": "plus jakarta sans",
+    "brandon text": "plus jakarta sans",
+    "brandon grotesque": "plus jakarta sans",
+    "neue haas grotesk": "inter",
+    "neue montreal": "plus jakarta sans",
+    "pp neue montreal": "plus jakarta sans",
+    "suisse intl": "inter",
+    "apercu": "dm sans",
+    "gt america": "inter",
+    "circular": "plus jakarta sans",
+    "sohne": "inter",
+    "roobert": "manrope",
+    "aeonik": "space grotesk",
+    "editorial new": "instrument serif",
+    "pp editorial new": "instrument serif",
+}
+
+HOVER_ROLE_LABELS: Dict[str, str] = {
+    "primary_cta": "Primary Button",
+    "card": "Showcase Card",
+    "showcase_card": "Showcase Card",
+    "nav_link": "Navigation Link",
+    "cta": "Primary Action",
 }
 
 
@@ -156,7 +266,7 @@ _VERTICAL_PATTERNS: Dict[str, List[re.Pattern[str]]] = {
 _LIGHT_PATTERNS = _compile_word_patterns(LIGHT_KEYWORDS)
 _DARK_PATTERNS = _compile_word_patterns(DARK_KEYWORDS)
 _HIGH_MOTION_PATTERNS = _compile_word_patterns(HIGH_MOTION_KEYWORDS)
-_MINIMAL_MOTION_PATTERNS = _compile_word_patterns(MINIMAL_MOTION_KEYWORDS)
+_MINIMAL_MOTION_PATTERNS = _compile_word_patterns(MINIMAL_MOTION_PHRASES)
 _WEBGL_PATTERNS = _compile_word_patterns(WEBGL_KEYWORDS)
 _NEGATION_RE = re.compile(
     r"\b(?:no|not|without|avoid|never|anti)[-\s]+(?:a\s+|an\s+|the\s+|any\s+)?[\w-]+(?:\s+mode)?\b",
@@ -219,41 +329,131 @@ def _hex_chroma(hex_color: str) -> int:
     return max(r, g, b) - min(r, g, b)
 
 
+def _is_neon_purple_or_garish_yellow(hex_color: str) -> bool:
+    r, g, b = _hex_to_rgb(hex_color)
+    chroma = max(r, g, b) - min(r, g, b)
+    if chroma < 70:
+        return False
+    # Neon purple/violet (high R & B, low G) or garish saturated yellow (high R & G, low B)
+    is_purple = (b >= 140 and r >= 100 and g <= 100)
+    is_yellow = (r >= 210 and g >= 180 and b <= 80)
+    return is_purple or is_yellow
+
+
 def hex_luma(hex_color: str) -> float:
     r, g, b = _hex_to_rgb(hex_color)
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
-def _harmonize_surface_and_border(
+def _relative_luminance(hex_color: str) -> float:
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    r, g, b = _hex_to_rgb(hex_color)
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def wcag_contrast(hex_a: str, hex_b: str) -> float:
+    """Exact WCAG 2.1 sRGB contrast ratio (1.0 .. 21.0)."""
+    la = _relative_luminance(hex_a)
+    lb = _relative_luminance(hex_b)
+    hi, lo = max(la, lb), min(la, lb)
+    return round((hi + 0.05) / (lo + 0.05), 2)
+
+
+def _ensure_min_contrast(
+    fg_hex: str,
+    backgrounds: List[str],
+    target_ink: str,
+    min_ratio: float,
+) -> str:
+    """S1/S2/H2/N2: Mix fg_hex toward target_ink until it meets min_ratio against all backgrounds."""
+    cur = fg_hex.lower()
+    if all(wcag_contrast(cur, bg) >= min_ratio for bg in backgrounds):
+        return cur
+    for step in range(1, 21):
+        cand = _mix_hex(cur, target_ink, step / 20.0)
+        if all(wcag_contrast(cand, bg) >= min_ratio for bg in backgrounds):
+            return cand
+    return target_ink.lower()
+
+
+def _harmonize_palette(
     bg_hex: str,
     ink_hex: str,
     surface_hex: str,
+    muted_hex: str,
     border_hex: str,
     accent_hex: str,
-) -> Tuple[str, str]:
+    avoid_garish_accent: bool = False,
+) -> Dict[str, str]:
     """
-    F8: Ensure elevated surface & hairline border are low-chroma neutrals coherent
-    with bg_hex (never saturated teal surfaces or accent-blue hairlines).
+    S1/S2/S7/H2/N2/F8: Harmonize palette tokens with strict WCAG 2.1 contrast guarantees:
+    - ink_hex >= 4.5:1 against bg & surface
+    - muted_hex >= 4.5:1 against bg & surface (low-chroma neutral)
+    - accent_hex >= 3.0:1 against bg & surface (and avoids neon purple/garish yellow when requested)
+    - focus_ring >= 3.0:1 against bg & surface
+    - surface_hex & border_hex are low-chroma neutrals coherent with bg_hex
     """
-    bg_luma = hex_luma(bg_hex)
-    surf_luma = hex_luma(surface_hex)
-    if _hex_chroma(surface_hex) > 36 or abs(surf_luma - bg_luma) > 55 or surface_hex.lower() == accent_hex.lower():
-        surface_hex = _mix_hex(bg_hex, ink_hex, 0.05 if bg_luma >= 110 else 0.08)
+    bg = bg_hex.lower()
+    is_light = hex_luma(bg) >= 110.0
+    fallback_ink = "#111111" if is_light else "#f5f5f7"
 
-    bord_luma = hex_luma(border_hex)
+    ink = _ensure_min_contrast(ink_hex, [bg], fallback_ink, 7.0)
+    if wcag_contrast(ink, bg) < 4.5:
+        ink = fallback_ink
+
+    # Surface: low-chroma subtle lift from bg with minimum separation (R2-3 / H3)
+    bg_luma = hex_luma(bg)
+    surf = surface_hex.lower()
     if (
-        _hex_chroma(border_hex) > 32
-        or abs(bord_luma - bg_luma) > 95
-        or border_hex.lower() == accent_hex.lower()
-        or border_hex.lower() == bg_hex.lower()
+        _hex_chroma(surf) > 32
+        or abs(hex_luma(surf) - bg_luma) > 48
+        or abs(hex_luma(surf) - bg_luma) < 10
+        or surf == accent_hex.lower()
     ):
-        border_hex = _mix_hex(bg_hex, ink_hex, 0.14 if bg_luma >= 110 else 0.18)
+        surf = _mix_hex(bg, ink, 0.05 if is_light else 0.08)
+    ink = _ensure_min_contrast(ink, [bg, surf], fallback_ink, 4.5)
 
-    return surface_hex.lower(), border_hex.lower()
+    # Border: low-chroma hairline distinct from bg & accent with visible separation (R2-3 / H3)
+    bord = border_hex.lower()
+    if (
+        _hex_chroma(bord) > 28
+        or abs(hex_luma(bord) - bg_luma) > 85
+        or abs(hex_luma(bord) - bg_luma) < 22
+        or wcag_contrast(bord, bg) < 1.28
+        or bord == accent_hex.lower()
+        or bord == bg
+    ):
+        bord = _mix_hex(bg, ink, 0.16 if is_light else 0.22)
+
+    # Muted: low-chroma secondary ink meeting WCAG AA >= 4.5:1 on both bg and surface
+    muted = muted_hex.lower()
+    if _hex_chroma(muted) > 40 or not all(wcag_contrast(muted, b) >= 4.5 for b in (bg, surf)):
+        base_muted = _mix_hex(bg, ink, 0.58)
+        muted = _ensure_min_contrast(base_muted, [bg, surf], ink, 4.5)
+
+    # Accent: avoid neon-purple/garish-yellow contradiction when inappropriate; ensure >= 3.0:1
+    acc = accent_hex.lower()
+    if avoid_garish_accent and _is_neon_purple_or_garish_yellow(acc):
+        acc = "#2d5a4c" if is_light else "#38bdf8"
+    acc = _ensure_min_contrast(acc, [bg, surf], ink, 3.0)
+
+    focus_ring = acc if all(wcag_contrast(acc, b) >= 3.0 for b in (bg, surf)) else ink
+    return {
+        "bg_hex": bg,
+        "surface_hex": surf,
+        "ink_hex": ink,
+        "muted_hex": muted,
+        "border_hex": bord,
+        "accent_hex": acc,
+        "focus_ring": focus_ring,
+    }
 
 
-def _sanitize_css_length(val: str, min_px: float = 16.0, fallback: str = "24px") -> str:
-    """F6: Validate numeric px/rem length and clamp to >= min_px."""
+def _sanitize_css_length(val: str, min_px: float = 16.0, max_px: float = 128.0, fallback: str = "24px") -> str:
+    """R2-5: Normalize all length tokens consistently to px (zero mixed rem/px)."""
     v = (val or "").strip()
     if not v or "var(" in v or "e+" in v.lower() or "e-" in v.lower():
         return fallback
@@ -263,14 +463,35 @@ def _sanitize_css_length(val: str, min_px: float = 16.0, fallback: str = "24px")
     num = float(m.group(1))
     unit = m.group(2).lower()
     px = num * 16.0 if unit == "rem" else num
-    if px < min_px or px > 256.0:
+    if px < min_px or px > max_px:
         return fallback
-    return f"{int(round(px))}px" if unit == "px" else f"{num:g}rem"
+    return f"{int(round(px))}px"
 
 
-def _sanitize_radii(raw_radii: List[str]) -> List[str]:
-    """F6: Keep only valid numeric px/rem border radii (<= 64px or pill); drop var(), %, sci-notation."""
-    clean: List[str] = []
+def _sanitize_container_max(val: str, fallback: str = "1320px") -> str:
+    """S9: Clamp container_max strictly to [960px..1440px] so it never exceeds the 1440px desktop spec."""
+    v = (val or "").strip()
+    if not v or "var(" in v or "%" in v or v.lower() == "none":
+        return fallback
+    m = re.fullmatch(r"([0-9]*\.?[0-9]+)(px|rem)", v, re.I)
+    if not m:
+        return fallback
+    num = float(m.group(1))
+    px = num * 16.0 if m.group(2).lower() == "rem" else num
+    if px < 960.0:
+        return fallback
+    clamped = int(round(min(1440.0, px)))
+    return f"{clamped}px"
+
+
+def _sanitize_radii(raw_radii: List[str]) -> Tuple[List[str], bool]:
+    """
+    H1/N3/S5: Parse numeric px/rem radii, exclude pill (>=999px) from sm/md,
+    sort ascending numerically by px so --radius-sm <= --radius-md, and return
+    (clean_css_radii, has_pill).
+    """
+    numeric: List[Tuple[float, str]] = []
+    has_pill = False
     for r in raw_radii:
         v = (r or "").strip()
         if not v or "var(" in v or "%" in v or "e+" in v.lower() or "e-" in v.lower():
@@ -282,22 +503,100 @@ def _sanitize_radii(raw_radii: List[str]) -> List[str]:
         unit = m.group(2).lower()
         px = num * 16.0 if unit == "rem" else num
         if px >= 999:
-            tok = "9999px (pill)"
-        elif 0 <= px <= 64:
-            tok = f"{int(round(px))}px" if unit == "px" else f"{num:g}rem"
-        else:
+            has_pill = True
+        elif 0 <= px <= 32:
+            tok = f"{int(round(px))}px"
+            numeric.append((px, tok))
+    numeric.sort(key=lambda x: x[0])
+    seen = set()
+    ordered: List[str] = []
+    for _, tok in numeric:
+        if tok not in seen:
+            seen.add(tok)
+            ordered.append(tok)
+    if not ordered:
+        ordered = ["4px", "12px"]
+    elif len(ordered) == 1:
+        px0 = float(re.match(r"([0-9.]+)", ordered[0]).group(1))
+        ordered.append(f"{min(24, int(round(px0)) + 8)}px")
+    else:
+        # R3-6: Keep sm/md ratio coherent (avoid jarring 3px vs 20px jump)
+        p0 = float(re.match(r"([0-9.]+)", ordered[0]).group(1))
+        p1 = float(re.match(r"([0-9.]+)", ordered[1]).group(1))
+        if p0 > 0 and (p1 / p0) > 4.0:
+            ordered[1] = f"{min(16, max(8, int(round(p0 * 3))))}px"
+    return ordered[:2], has_pill
+
+
+CSS_GENERIC_FAMILIES = {
+    "sans-serif", "serif", "monospace", "system-ui", "ui-sans-serif", "ui-serif",
+    "ui-monospace", "ui-rounded", "cursive", "fantasy", "emoji", "math", "fangsong",
+}
+BANNED_FONT_SUBSTRINGS = (
+    "emoji", "symbol", "wingding", "webding", "dingbat", "icomoon", "fontawesome",
+    "material icons", "dashicons", "wfont", "bodyfont", "paragraph",
+)
+
+
+def _sanitize_font_stack(
+    raw_font: str,
+    role: str = "body",
+    vertical: str = "",
+    mood_keywords: Optional[List[str]] = None,
+) -> str:
+    """
+    R2-1/R2-2/H2/R3-1: Strict allowlist font stack sanitizer with vertical/mood-aware pairing:
+    - Rejects emoji, symbol, dingbat, icon, and scraped junk fonts
+    - Never quotes CSS generic keywords (ui-monospace, system-ui, serif, sans-serif, monospace)
+    - Maps proprietary/unknown @font-face names to vertical-appropriate Google Fonts equivalents
+      (avoiding collapsing every brief to generic Space Grotesk + Inter + JetBrains Mono)
+    """
+    v_defaults = VERTICAL_DEFAULT_FONTS.get(vertical) or {
+        "display": "'Bricolage Grotesque', system-ui, sans-serif",
+        "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    }
+    moods = set(mood_keywords or [])
+    if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion", "editorial", "architecture", "photography"):
+        v_defaults = dict(v_defaults)
+        v_defaults["display"] = KNOWN_FONT_FALLBACKS["instrument serif"]
+
+    raw = (raw_font or "").strip()
+    if not raw or "not declared" in raw.lower():
+        return v_defaults.get(role, v_defaults["body"])
+
+    for candidate in raw.split(","):
+        first = candidate.strip().strip("'\"")
+        first = re.sub(r"^__+", "", first)
+        first = re.sub(r"[_-][0-9a-fA-F]{6,}$", "", first)
+        first = re.sub(r"\s+", " ", first).strip()
+        low = first.lower()
+        if not first or len(first) < 3:
             continue
-        if tok not in clean:
-            clean.append(tok)
-    return clean[:4] or ["0px", "8px", "9999px (pill)"]
+        if any(bad in low for bad in BANNED_FONT_SUBSTRINGS) or re.fullmatch(r"[\w]*font\d*", low):
+            continue
+        if low in CSS_GENERIC_FAMILIES:
+            if role == "mono" or "mono" in low:
+                return v_defaults["mono"]
+            continue
+        if low in PROPRIETARY_FONT_MAP:
+            low = PROPRIETARY_FONT_MAP[low]
+        if low in KNOWN_FONT_FALLBACKS:
+            # If brief explicitly asks for luxury/editorial serif on ecommerce/fashion and scraped font is plain sans, elevate display
+            if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion") and "serif" not in KNOWN_FONT_FALLBACKS[low]:
+                return v_defaults["display"]
+            return KNOWN_FONT_FALLBACKS[low]
+        if role == "mono" or "mono" in low or "code" in low:
+            return v_defaults["mono"]
+        if any(k in low for k in ("serif", "garamond", "baskerville", "georgia", "playfair", "caslon", "bodoni", "fraunces")):
+            return KNOWN_FONT_FALLBACKS["newsreader"]
+        return v_defaults.get(role, v_defaults["body"])
+
+    return v_defaults.get(role, v_defaults["body"])
 
 
-def _classify_beziers(raw_beziers: List[str]) -> Tuple[str, str]:
-    """
-    F10: Classify cubic-bezier(x1, y1, x2, y2) curves by shape so ease-in curves
-    like (.4, 0, 1, 1) are never used for hero/entrance reveals.
-    Returns (primary_interactive_bezier, reveal_ease_out_bezier).
-    """
+def _classify_beziers(raw_beziers: List[str], allow_overshoot: bool = False) -> Tuple[str, str]:
+    """F10/R3-3: Classify cubic-bezier curves; reject ease-in for reveals and negative-y overshoot unless requested."""
     ease_out: List[str] = []
     ease_in_out: List[str] = []
     for b in raw_beziers:
@@ -308,7 +607,8 @@ def _classify_beziers(raw_beziers: List[str]) -> Tuple[str, str]:
         if not m:
             continue
         x1, y1, x2, y2 = (float(m.group(i)) for i in range(1, 5))
-        # Reject pure ease-in (starts flat y1<=0.15 and ends steep x2>=0.85)
+        if not allow_overshoot and (y1 < 0.0 or y1 > 1.0 or y2 < 0.0 or y2 > 1.0):
+            continue
         if y1 <= 0.15 and x2 >= 0.85:
             continue
         if x1 <= 0.35 and x2 <= 0.45 and y2 >= 0.85:
@@ -333,23 +633,22 @@ def _parse_px_size(spec_str: str) -> Optional[float]:
 
 
 def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str, str, str]:
-    """F11: Normalize measured H1/H2/Body into clean, non-contradictory scale contracts ensuring H1 > H2 > Body."""
-    h1_px = _parse_px_size(h1_raw) or 64.0
-    h2_px = _parse_px_size(h2_raw) or 36.0
+    """F11/R2-5: Normalize measured H1/H2/Body with editorial display floors (ignoring <36px eyebrow H1s)."""
+    raw_h1 = _parse_px_size(h1_raw) or 64.0
+    raw_h2 = _parse_px_size(h2_raw) or 36.0
     body_px = _parse_px_size(body_raw) or 16.0
 
-    # Clamp to realistic editorial bounds and enforce strict H1 > H2 > Body hierarchy
     body_px = max(14.0, min(20.0, body_px))
-    h2_px = max(body_px + 10.0, min(56.0, h2_px))
-    h1_px = max(h2_px + 14.0, min(112.0, h1_px))
+    h2_px = max(32.0, min(56.0, raw_h2 if raw_h2 >= 24.0 else 36.0))
+    h1_px = max(56.0, h2_px + 18.0, min(112.0, raw_h1 if raw_h1 >= 36.0 else 68.0))
 
-    def _extract_weight(raw: str, default: str) -> str:
+    def _extract_weight(raw: str, default: int) -> int:
         mw = re.search(r"font-weight:\s*(\d{3})", raw or "")
-        return mw.group(1) if mw else default
+        return int(mw.group(1)) if mw else default
 
-    h1_w = int(_extract_weight(h1_raw, "500"))
-    h2_w = min(h1_w, int(_extract_weight(h2_raw, "500")))
-    body_w = int(_extract_weight(body_raw, "400"))
+    h1_w = _extract_weight(h1_raw, 500)
+    h2_w = min(h1_w, _extract_weight(h2_raw, 500))
+    body_w = _extract_weight(body_raw, 400)
 
     h1_min = max(32, int(round(h1_px * 0.55)))
     h2_min = max(22, int(round(h2_px * 0.65)))
@@ -367,7 +666,7 @@ def _split_frontmatter(text: str) -> Tuple[str, str]:
 
 
 def _infer_verticals(text: str) -> List[str]:
-    """F2: Word-boundary regex matching so 'ai' never fires on 'waiter'/'paint'."""
+    """F2/H3/N1: Word-boundary regex matching on domain-specific vertical keywords."""
     cleaned = _NEGATION_RE.sub(" ", text or "")
     matched: List[Tuple[int, str]] = []
     for vert, pats in _VERTICAL_PATTERNS.items():
@@ -444,9 +743,10 @@ def extract_target_profile(
     disp_m = re.search(r"-\s*\*\*Display Typography\*\*:\s*`([^`]+)`", bp_txt)
     body_m = re.search(r"-\s*\*\*Primary Body Stack\*\*:\s*`([^`]+)`", bp_txt)
     mono_m = re.search(r"-\s*\*\*Technical / Metadata Stack\*\*:\s*`([^`]+)`", bp_txt)
-    display_font = disp_m.group(1).strip() if disp_m else "Inter, system-ui, sans-serif"
-    body_font = body_m.group(1).strip() if body_m else display_font
-    mono_font = mono_m.group(1).strip() if mono_m else "ui-monospace, SFMono-Regular, monospace"
+    # Store raw scraped font names so compose_master_prompt() applies vertical/mood-aware sanitization dynamically (R4-1)
+    display_font = disp_m.group(1).strip() if disp_m else ""
+    body_font = body_m.group(1).strip() if body_m else ""
+    mono_font = mono_m.group(1).strip() if mono_m else ""
 
     h1_m = re.search(r"-\s*\*\*Hero Display \(`H1`\)\*\*:\s*(.+)", bp_txt)
     h2_m = re.search(r"-\s*\*\*Section Heading \(`H2`\)\*\*:\s*(.+)", bp_txt)
@@ -458,21 +758,18 @@ def extract_target_profile(
     cmax_m = re.search(r"-\s*\*\*Master Container Bounds\*\*:\s*`([^`]+)`", bp_txt)
     pad_m = re.search(r"-\s*\*\*Canvas Lateral Padding & Spacing\*\*:\s*`([^`]+)` lateral canvas padding with `([^`]+)` grid gap", bp_txt)
     rad_m = re.search(r"-\s*\*\*Border Radius Scale\*\*:\s*(.+)", bp_txt)
-    container_max = cmax_m.group(1).strip() if cmax_m else "1320px"
-    grid_pad = _sanitize_css_length(pad_m.group(1).strip() if pad_m else "24px", min_px=16.0, fallback="24px")
-    grid_gap = _sanitize_css_length(pad_m.group(2).strip() if pad_m else "24px", min_px=12.0, fallback="24px")
-    radii = _sanitize_radii(re.findall(r"`([^`]+)`", rad_m.group(1)) if rad_m else [])
+    container_max = _sanitize_container_max(cmax_m.group(1).strip() if cmax_m else "1320px")
+    grid_pad = _sanitize_css_length(pad_m.group(1).strip() if pad_m else "24px", min_px=16.0, max_px=64.0, fallback="24px")
+    grid_gap = _sanitize_css_length(pad_m.group(2).strip() if pad_m else "24px", min_px=12.0, max_px=32.0, fallback="24px")
+    radii, has_pill_radius = _sanitize_radii(re.findall(r"`([^`]+)`", rad_m.group(1)) if rad_m else [])
 
     beziers = list(dict.fromkeys(re.findall(r"cubic-bezier\([^)]+\)", bp_txt)))[:4] or ["cubic-bezier(0.22, 1, 0.36, 1)"]
+    # N1: Derive scroll_libs & has_webgl strictly from runtime behavior.json telemetry + capture_tier
     scroll_driver = behavior.get("scroll_driver") or "native"
     scroll_libs = list(behavior.get("scroll_libs") or [])
-    if "GSAP" in bp_txt and not any("gsap" in l.lower() for l in scroll_libs):
-        scroll_libs.append("GSAP")
-    if "Lenis" in bp_txt and not any("lenis" in l.lower() for l in scroll_libs):
-        scroll_libs.append("Lenis")
-    if ("Three.js" in bp_txt or "WebGL" in archetype) and not any("three" in l.lower() or "webgl" in l.lower() for l in scroll_libs):
-        scroll_libs.append("Three.js / WebGL")
-    has_webgl = capture_tier == "tier2_webgl" or any("webgl" in l.lower() or "three" in l.lower() for l in scroll_libs)
+    has_webgl = capture_tier == "tier2_webgl" or any(
+        "webgl" in l.lower() or "three" in l.lower() for l in scroll_libs
+    )
 
     desk_kfs = behavior.get("desktop_keyframes") or []
     mob_kfs = behavior.get("mobile_keyframes") or []
@@ -510,19 +807,19 @@ def extract_target_profile(
         if sp.get("transition_type") in ("SPA", "MPA") and transition_type == "direct":
             transition_type = sp["transition_type"]
 
-    vertical_tags = _infer_verticals(f"{slug.replace('-', ' ')} {title} {summary} {archetype}")
+    # H1/R2-1: Never assign "design-studio" or "portfolio" as fallback to unmatched sites
+    vertical_tags = _infer_verticals(f"{slug.replace('-', ' ')} {title} {summary}")
     if not vertical_tags:
-        vertical_tags = ["design-studio" if has_webgl or scroll_libs else "editorial"]
+        vertical_tags = ["general"]
 
     embed_text = (
-        f"Target: {title}. Archetype: {archetype}. Polarity: {polarity} mode ({bg_hex} canvas, {ink_hex} ink, {accent_hex} accent). "
+        f"Target: {title}. Polarity: {polarity} mode ({bg_hex} canvas, {ink_hex} ink, {accent_hex} accent). "
         f"Verticals: {', '.join(vertical_tags)}. Summary: {summary}. "
         f"Typography: display {display_font}, body {body_font}. "
         f"Motion & Scroll: {scroll_driver} driver, libs {', '.join(scroll_libs) or 'CSS transitions'}, "
-        f"beziers {', '.join(beziers[:2])}, {len(desk_kfs)} desktop keyframes covering {int(scroll_coverage * 100)}% of {max_h}px. "
+        f"beziers {', '.join(beziers[:2])}, {len(desk_kfs)} desktop keyframes covering {int(scroll_coverage * 100)}%. "
         f"Interactive: nav_drawer={bool(nav_p.get('triggered'))}, hover_diffs={len(hover_diffs)}, "
-        f"interactive_controls={bool(inter_p.get('triggered'))}, theme_toggle={bool(theme_p.get('changed'))}, "
-        f"subpages={len(subpage_paths)} ({transition_type})."
+        f"interactive_controls={bool(inter_p.get('triggered'))}, subpages={len(subpage_paths)} ({transition_type})."
     )
 
     return {
@@ -549,6 +846,7 @@ def extract_target_profile(
         "grid_pad": grid_pad,
         "grid_gap": grid_gap,
         "radii": radii,
+        "has_pill_radius": has_pill_radius,
         "beziers": beziers,
         "scroll_driver": scroll_driver,
         "scroll_libs": scroll_libs,
@@ -575,7 +873,7 @@ def get_composer_db(db_path: Path = DEFAULT_COMPOSER_DB_PATH) -> sqlite3.Connect
     conn = sqlite3.connect(str(db_path))
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
-    conn.enable_load_extension(False)  # F18: disable extension loading immediately after sqlite_vec loads
+    conn.enable_load_extension(False)
     with conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS target_profiles (
@@ -607,9 +905,7 @@ def index_behavioral_profiles(
     db_path: Path = DEFAULT_COMPOSER_DB_PATH,
 ) -> Dict[str, int]:
     """Rebuild the SQLite + sqlite-vec prompt-composer index strictly from live behavioral_journey_v2 targets."""
-    conn = get_composer_db(db_path)
     model = get_embed_model()
-
     slugs = sorted([p.name for p in wiki_targets_dir.iterdir() if p.is_dir() and not p.name.startswith(".")])
     profiles: List[Dict[str, Any]] = []
     skipped = 0
@@ -624,37 +920,37 @@ def index_behavioral_profiles(
     embeddings = list(model.embed(texts)) if texts else []
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    with conn:
-        conn.execute("DELETE FROM vec_profiles")
-        conn.execute("DELETE FROM target_profiles")
-        for prof, emb in zip(profiles, embeddings):
-            cur = conn.execute(
-                """
-                INSERT INTO target_profiles (
-                    slug, polarity, is_shallow, has_webgl, desktop_keyframes,
-                    scroll_coverage, verticals_json, scroll_libs_json, profile_json, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    prof["slug"],
-                    prof["polarity"],
-                    1 if prof["is_shallow"] else 0,
-                    1 if prof["has_webgl"] else 0,
-                    prof["desktop_keyframes_count"],
-                    prof["scroll_coverage"],
-                    json.dumps(prof["vertical_tags"]),
-                    json.dumps(prof["scroll_libs"]),
-                    json.dumps(prof),
-                    now_iso,
-                ),
-            )
-            pid = cur.lastrowid
-            conn.execute(
-                "INSERT INTO vec_profiles(id, embedding) VALUES (?, ?)",
-                (pid, pack_vector(list(emb))),
-            )
+    with contextlib.closing(get_composer_db(db_path)) as conn:
+        with conn:
+            conn.execute("DELETE FROM vec_profiles")
+            conn.execute("DELETE FROM target_profiles")
+            for prof, emb in zip(profiles, embeddings):
+                cur = conn.execute(
+                    """
+                    INSERT INTO target_profiles (
+                        slug, polarity, is_shallow, has_webgl, desktop_keyframes,
+                        scroll_coverage, verticals_json, scroll_libs_json, profile_json, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        prof["slug"],
+                        prof["polarity"],
+                        1 if prof["is_shallow"] else 0,
+                        1 if prof["has_webgl"] else 0,
+                        prof["desktop_keyframes_count"],
+                        prof["scroll_coverage"],
+                        json.dumps(prof["vertical_tags"]),
+                        json.dumps(prof["scroll_libs"]),
+                        json.dumps(prof),
+                        now_iso,
+                    ),
+                )
+                pid = cur.lastrowid
+                conn.execute(
+                    "INSERT INTO vec_profiles(id, embedding) VALUES (?, ?)",
+                    (pid, pack_vector(list(emb))),
+                )
 
-    conn.close()
     light_cnt = sum(1 for p in profiles if p["polarity"] == "light")
     dark_cnt = sum(1 for p in profiles if p["polarity"] == "dark")
     return {
@@ -666,11 +962,10 @@ def index_behavioral_profiles(
 
 
 def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefIntent:
-    """F2/F3/F14: Deterministically decompose a user brief using word-boundary regexes and negation stripping."""
+    """F2/F3/S3/S13: Word-boundary + negation-aware intent decomposition."""
     single_line = re.sub(r"\s+", " ", (brief or "")).strip()
     cleaned = _NEGATION_RE.sub(" ", single_line)
 
-    # Polarity detection (count family presence once, negation stripped)
     has_light = any(p.search(cleaned) for p in _LIGHT_PATTERNS)
     has_dark = any(p.search(cleaned) for p in _DARK_PATTERNS)
     polarity: Optional[str] = None
@@ -684,9 +979,10 @@ def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefI
         polarity = "light" if light_hits >= dark_hits else "dark"
 
     wants_webgl = any(p.search(cleaned) for p in _WEBGL_PATTERNS)
-    high_motion = any(p.search(cleaned) for p in _HIGH_MOTION_PATTERNS) or wants_webgl
-    min_motion = any(p.search(cleaned) for p in _MINIMAL_MOTION_PATTERNS)
-    motion_level = "minimal" if (min_motion and not high_motion) else ("high" if high_motion else "medium")
+    explicit_minimal_motion = bool(re.search(r"\b(?:zero|no|subtle|minimal|calm|quiet)\s+motion\b", single_line, re.I))
+    min_motion = explicit_minimal_motion or any(p.search(cleaned) for p in _MINIMAL_MOTION_PATTERNS)
+    high_motion = (not explicit_minimal_motion) and (any(p.search(cleaned) for p in _HIGH_MOTION_PATTERNS) or wants_webgl)
+    motion_level = "minimal" if (explicit_minimal_motion or (min_motion and not high_motion)) else ("high" if high_motion else "medium")
 
     verticals = _infer_verticals(single_line)
     if not verticals:
@@ -694,7 +990,7 @@ def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefI
 
     if wants_webgl:
         hero_style = "webgl-interactive-hero"
-    elif (re.search(r"\bmotion\b", cleaned, re.I) and re.search(r"\bhero\b", cleaned, re.I)) or high_motion:
+    elif motion_level == "high":
         hero_style = "choreographed-motion-hero"
     elif "ecommerce" in verticals or re.search(r"\b(?:shop|store|storefront)\b", cleaned, re.I):
         hero_style = "editorial-product-hero"
@@ -728,7 +1024,7 @@ def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefI
 
 
 def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefIntent) -> Tuple[float, List[str]]:
-    """F9: Transparent hybrid re-ranking combining vector similarity + structured design facets."""
+    """H3/N1/S7/F9: Hybrid re-ranking prioritizing primary vertical, polarity, motion alignment, and aesthetic coherence."""
     sim = max(0.0, 1.0 - float(distance))
     score = sim
     reasons: List[str] = [f"semantic={sim:.2f}"]
@@ -741,11 +1037,30 @@ def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefInte
             score -= 0.55
             reasons.append("polarity-mismatch(-0.55)")
 
-    overlap = set(intent.verticals) & set(profile.get("vertical_tags") or [])
-    if overlap:
-        bonus = min(0.36, 0.24 + 0.06 * (len(overlap) - 1))
-        score += bonus
-        reasons.append(f"vertical={','.join(sorted(overlap))}(+{bonus:.2f})")
+    p_verts = set(profile.get("vertical_tags") or [])
+    primary_v = intent.verticals[0] if intent.verticals else ""
+    if primary_v and primary_v in p_verts:
+        score += 0.30
+        reasons.append(f"primary-vertical={primary_v}(+0.30)")
+    extra_overlap = (set(intent.verticals[1:]) & p_verts) if len(intent.verticals) > 1 else set()
+    if extra_overlap:
+        score += 0.10
+        reasons.append(f"secondary-vertical={','.join(sorted(extra_overlap))}(+0.10)")
+
+    # R3-2: Mood-keyword alignment bonus against target title & summary
+    if intent.mood_keywords:
+        hay = f"{profile.get('title', '')} {profile.get('summary', '')}".lower()
+        mood_hits = sum(1 for mk in intent.mood_keywords if re.search(rf"(?<!\w){re.escape(mk)}(?!\w)", hay))
+        if mood_hits > 0:
+            mb = min(0.14, 0.08 + 0.03 * (mood_hits - 1))
+            score += mb
+            reasons.append(f"mood({mood_hits},+{mb:.2f})")
+
+    # S7: Penalize garish/neon accents when brief asks for minimal/luxury/editorial
+    if set(intent.mood_keywords) & {"minimal", "luxury", "editorial", "architectural"}:
+        if _is_neon_purple_or_garish_yellow(profile.get("accent_hex", "")):
+            score -= 0.18
+            reasons.append("accent-clash(-0.18)")
 
     libs = profile.get("scroll_libs") or []
     has_scroll_motion_libs = any(
@@ -767,8 +1082,8 @@ def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefInte
         reasons.append("webgl-penalty-minimal(-0.25)")
 
     if intent.wants_webgl and profile.get("has_webgl"):
-        score += 0.24
-        reasons.append("webgl(+0.24)")
+        score += 0.28
+        reasons.append("webgl(+0.28)")
     elif not intent.wants_webgl and profile.get("has_webgl"):
         score -= 0.10
         reasons.append("unrequested-webgl(-0.10)")
@@ -795,30 +1110,51 @@ def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefInte
 def select_matching_playbooks(
     intent: BriefIntent,
     playbooks_dir: Path = DEFAULT_PLAYBOOKS_DIR,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
+    """Select relevant Fleet wiki playbooks and distill 2-3 concrete architectural principles (N5)."""
     mapping = [
         ("agency-and-ecommerce-patterns.md", {"design-studio", "agency", "ecommerce", "fashion", "portfolio"}),
         ("architectural-and-spatial-patterns.md", {"architecture", "photography", "editorial", "food-hospitality", "culture-art"}),
         ("tech-and-experimental-patterns.md", {"saas", "ai-tech"}),
     ]
-    selected: List[Dict[str, str]] = []
+    meta_skip = ("when to apply", "overview", "introduction", "checklist", "summary", "references", "how to use")
+    primary_v = intent.verticals[0] if intent.verticals else ""
+    selected: List[Dict[str, Any]] = []
     vset = set(intent.verticals)
     for fname, tags in mapping:
         p = playbooks_dir / fname
         if not p.exists():
             continue
         if (vset & tags) or (intent.wants_webgl and "tech-and-experimental" in fname):
-            first_h = ""
-            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("# "):
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            first_h = fname
+            principles: List[str] = []
+            for line in txt.splitlines():
+                if line.startswith("# ") and first_h == fname:
                     first_h = line[2:].strip()
-                    break
-            selected.append({"file": fname, "rel_path": f"wiki/playbooks/{fname}", "title": first_h or fname})
+                elif line.startswith("### ") and len(principles) < 2:
+                    cleaned_h = re.sub(r"^###\s*[\d.)\s]*", "", line).strip()
+                    low_h = cleaned_h.lower()
+                    if any(m in low_h for m in meta_skip):
+                        continue
+                    # R2-4: Never leak e-commerce headings into non-ecommerce briefs or agency headings into ecommerce
+                    if primary_v not in ("ecommerce", "fashion") and any(k in low_h for k in ("e-commerce", "ecommerce", "checkout", "cart")):
+                        continue
+                    if primary_v in ("ecommerce", "fashion") and "creative agency" in low_h:
+                        continue
+                    principles.append(cleaned_h)
+            selected.append({
+                "file": fname,
+                "rel_path": f"wiki/playbooks/{fname}",
+                "title": first_h,
+                "principles": principles,
+            })
     if not selected and (playbooks_dir / "agency-and-ecommerce-patterns.md").exists():
         selected.append({
             "file": "agency-and-ecommerce-patterns.md",
             "rel_path": "wiki/playbooks/agency-and-ecommerce-patterns.md",
             "title": "Agency & E-Commerce Design Patterns",
+            "principles": ["Modular Grid & Asymmetric Framing", "Disciplined Typographic Scale"],
         })
     return selected[:2]
 
@@ -829,15 +1165,15 @@ def retrieve_references(
     top_k: int = 4,
     db_path: Path = DEFAULT_COMPOSER_DB_PATH,
 ) -> List[Dict[str, Any]]:
-    """F4: Retrieve and hybrid-rerank top-K live references with hard polarity filtering when polarity is requested."""
+    """F4/N8: Retrieve and hybrid-rerank top-K live references with hard polarity filtering across full catalog."""
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
     if intent is None:
         intent = parse_user_brief(brief)
     if not db_path.exists():
         raise FileNotFoundError(f"Prompt composer index not found at {db_path}. Run 'reverse-harness index-prompts' first.")
 
-    conn = get_composer_db(db_path)
     model = get_embed_model()
-
     query_text = (
         f"{intent.raw_brief}. Polarity: {intent.polarity or 'any'}. "
         f"Verticals: {', '.join(intent.verticals)}. "
@@ -845,25 +1181,23 @@ def retrieve_references(
     )
     qvec = pack_vector(list(list(model.embed([query_text]))[0]))
 
-    total_rows = int(conn.execute("SELECT COUNT(*) FROM target_profiles").fetchone()[0])
-    k_fetch = min(max(total_rows, 1), max(120, top_k * 20))
-
-    rows = conn.execute(
-        """
-        SELECT p.profile_json, v.distance
-        FROM vec_profiles v
-        JOIN target_profiles p ON p.id = v.id
-        WHERE v.embedding MATCH ? AND k = ?
-        ORDER BY v.distance ASC
-        """,
-        (qvec, k_fetch),
-    ).fetchall()
-    conn.close()
+    with contextlib.closing(get_composer_db(db_path)) as conn:
+        total_rows = int(conn.execute("SELECT COUNT(*) FROM target_profiles").fetchone()[0])
+        k_fetch = min(max(total_rows, 1), 2000)
+        rows = conn.execute(
+            """
+            SELECT p.profile_json, v.distance
+            FROM vec_profiles v
+            JOIN target_profiles p ON p.id = v.id
+            WHERE v.embedding MATCH ? AND k = ?
+            ORDER BY v.distance ASC
+            """,
+            (qvec, k_fetch),
+        ).fetchall()
 
     scored: List[Tuple[float, List[str], Dict[str, Any]]] = []
     for prof_json, dist in rows:
         prof = json.loads(prof_json)
-        # F4: Hard polarity filter when user explicitly requested light or dark
         if intent.polarity and prof.get("polarity") != intent.polarity:
             continue
         sc, reasons = _score_candidate(prof, float(dist), intent)
@@ -878,21 +1212,14 @@ def retrieve_references(
 
     chosen: List[Dict[str, Any]] = []
     seen_slugs = set()
-    role_names = [
-        "Primary Visual & Token Anchor",
-        "Motion & Scroll Choreography Reference",
-        "Multi-Page & Interactive Reference",
-        "Secondary Editorial & Layout Reference",
-    ]
     for sc, reasons, prof in scored:
         if prof["slug"] in seen_slugs:
             continue
         seen_slugs.add(prof["slug"])
-        idx = len(chosen)
         entry = dict(prof)
         entry["match_score"] = sc
         entry["match_reasons"] = reasons
-        entry["assigned_role"] = role_names[idx] if idx < len(role_names) else f"Reference #{idx + 1}"
+        entry["assigned_role"] = "Reference"
         chosen.append(entry)
         if len(chosen) >= top_k:
             break
@@ -900,8 +1227,9 @@ def retrieve_references(
     return chosen
 
 
-def _brand_leak_tokens(refs: List[Dict[str, Any]]) -> List[str]:
-    """F13: Collect slugs, hosts (with & without www.), titles, and distinctive slug tokens."""
+def _brand_leak_tokens(refs: List[Dict[str, Any]], exclude_text: str = "") -> List[str]:
+    """F13/S10/N7: Collect reference brand/domain tokens while excluding words present in the user's own brief."""
+    user_words = set(re.findall(r"[a-z0-9]+", (exclude_text or "").lower()))
     tokens: List[str] = []
     for r in refs:
         slug = (r.get("slug") or "").strip()
@@ -909,22 +1237,25 @@ def _brand_leak_tokens(refs: List[Dict[str, Any]]) -> List[str]:
         title = (r.get("title") or "").strip()
         host = urlparse(url).netloc.lower() if url else ""
         bare_host = host[4:] if host.startswith("www.") else host
+        primary_label = bare_host.split(".")[0] if bare_host else ""
         for tok in (url, host, bare_host, slug):
-            if tok and len(tok) >= 4:
+            if tok and len(tok) >= 4 and tok.lower() not in user_words:
                 tokens.append(tok)
-        if title and len(title) >= 5 and title.lower() not in COMMON_SLUG_WORDS:
-            tokens.append(title)
-        for part in re.split(r"[-_]+", slug.lower()):
-            if len(part) >= 6 and part not in COMMON_SLUG_WORDS and part not in ("com", "org", "net", "studio"):
-                tokens.append(part)
-    # Longest first so partial replacements don't mangle longer tokens
+        if primary_label and len(primary_label) >= 4 and primary_label not in COMMON_SLUG_WORDS and primary_label not in user_words:
+            tokens.append(primary_label)
+        if title and len(title) >= 5 and title.lower() not in COMMON_SLUG_WORDS and title.lower() not in user_words:
+            # Skip multi-word generic titles made entirely of common/user words
+            twords = set(re.findall(r"[a-z0-9]+", title.lower()))
+            if not twords.issubset(COMMON_SLUG_WORDS | user_words):
+                tokens.append(title)
     return sorted(set(tokens), key=lambda x: -len(x))
 
 
-def _sanitize_brand_leaks(text: str, refs: List[Dict[str, Any]]) -> str:
+def _sanitize_brand_leaks(text: str, refs: List[Dict[str, Any]], user_brief: str = "") -> str:
+    """S10/H8/N7: Sanitize blueprint-derived text without ever mangling words from the user's own brief."""
     out = text
-    for tok in _brand_leak_tokens(refs):
-        out = re.sub(rf"(?<!\w){re.escape(tok)}(?!\w)", "[reference-pattern]", out, flags=re.I)
+    for tok in _brand_leak_tokens(refs, exclude_text=user_brief):
+        out = re.sub(rf"(?<!\w){re.escape(tok)}(?!\w)", "", out, flags=re.I)
     return out
 
 
@@ -967,23 +1298,28 @@ def _build_vertical_wireframe(
     container_max: str,
     grid_gap: str,
 ) -> str:
-    """F5: Generate domain-matched Desktop (1440px) & Mobile (390px) ASCII wireframes."""
-    def _b(text: str, width: int = 70) -> str:
-        return f"│ {text[:width]:<{width}s} │"
-
-    def _m(text: str, width: int = 32) -> str:
-        return f"│ {text[:width]:<{width}s} │"
-
+    """F5/N4: Domain-matched Desktop (1440px) & Mobile (390px) ASCII wireframes with dynamic box width (zero truncation)."""
     vset = set(intent.verticals)
     if vset & {"ecommerce", "fashion"}:
-        nav = "DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Shop · About · Bag"
-        hero = f"[0%-18%]  EDITORIAL PRODUCT HERO (bg: {bg_hex}, ink: {ink_hex})"
-        hero_sub = "          Featured Piece + Headline + Single Primary Shop CTA"
-        sec2 = f"[18%-50%] PRODUCT LISTING GRID (max-w: {container_max}, gap: {grid_gap})"
-        c1, c2 = "Product Card 01 (Price)", "Product Card 02 (Add)"
-        sec3 = "[50%-80%] PDP PREVIEW & CRAFT (Gallery | Sticky Specs + Buy Bar)"
-        sec3_sub = "          Full-Height Detail Photos      | Dimensions, Craft & CTA"
-        mob_lines = [
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Shop · About · Bag"],
+            [
+                f"[0%-18%]  EDITORIAL PRODUCT HERO (bg: {bg_hex}, ink: {ink_hex})",
+                "          Featured Piece + Headline + Single Primary Shop CTA",
+            ],
+            [
+                f"[18%-55%] PRODUCT LISTING GRID (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------------+  +------------------------+",
+                "          | Product Card 01 (Price)      |  | Product Card 02 (Add)  |",
+                "          +------------------------------+  +------------------------+",
+            ],
+            [
+                "[55%-82%] PDP PREVIEW & CRAFT (Gallery | Sticky Specs + Buy Bar)",
+                "          Full-Height Detail Photos      | Dimensions, Craft & CTA",
+            ],
+            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
             "MOBILE (390px) — Bar + [Bag]",
             "Editorial Product Hero (90svh)",
             "Filter Chips + 1-Col Grid",
@@ -991,14 +1327,25 @@ def _build_vertical_wireframe(
             "Craftsmanship Notes & Footer",
         ]
     elif vset & {"saas", "ai-tech"}:
-        nav = "DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Platform · Specs"
-        hero = f"[0%-18%]  {'WEBGL 3D' if intent.wants_webgl else 'KINETIC'} SYSTEM HERO (bg: {bg_hex}, ink: {ink_hex})"
-        hero_sub = "          Interactive System Stage + Telemetry HUD + Primary CTA"
-        sec2 = f"[18%-50%] CAPABILITIES & TELEMETRY (max-w: {container_max}, gap: {grid_gap})"
-        c1, c2 = "Subsystem Module 01 (Specs)", "Subsystem 02 (Metrics)"
-        sec3 = "[50%-80%] ARCHITECTURE & BENCHMARKS (Sticky Rail | Spec Tabs)"
-        sec3_sub = "          System Diagram / 3D Viewer     | Latency, API & Specs"
-        mob_lines = [
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Platform · Specs"],
+            [
+                f"[0%-18%]  {'WEBGL 3D' if intent.wants_webgl else 'KINETIC'} SYSTEM HERO (bg: {bg_hex}, ink: {ink_hex})",
+                "          Interactive System Stage + Telemetry HUD + Primary CTA",
+            ],
+            [
+                f"[18%-52%] CAPABILITIES & TELEMETRY (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------------+  +------------------------+",
+                "          | Subsystem Module 01 (Specs)  |  | Subsystem 02 (Metrics) |",
+                "          +------------------------------+  +------------------------+",
+            ],
+            [
+                "[52%-82%] ARCHITECTURE & BENCHMARKS (Sticky Rail | Spec Tabs)",
+                "          System Diagram / 3D Viewer     | Latency, API & Specs",
+            ],
+            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
             "MOBILE (390px) — Bar + [Menu]",
             "System Hero + Canvas Frame",
             "Capabilities (1-col cards)",
@@ -1006,14 +1353,25 @@ def _build_vertical_wireframe(
             "Enterprise CTA & Footer",
         ]
     elif "photography" in vset:
-        nav = "DESKTOP (1440px) — FIXED HEADER (64px) | Name · Archive · About · Info"
-        hero = f"[0%-18%]  FULL-BLEED VISUAL HERO (bg: {bg_hex}, ink: {ink_hex})"
-        hero_sub = "          Edge-to-Edge Frame + Minimal Title + Index Counter (01/06)"
-        sec2 = f"[18%-50%] ASYMMETRIC CONTACT SHEET (max-w: {container_max}, gap: {grid_gap})"
-        c1, c2 = "Series 01 (35mm / Plate)", "Series 02 (Editorial)"
-        sec3 = "[50%-80%] EXHIBITION ARCHIVE & CREDITS (Sticky Year | Hover Preview)"
-        sec3_sub = "          Chronological Index Table      | Active Frame Preview"
-        mob_lines = [
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HEADER (64px) | Name · Archive · About"],
+            [
+                f"[0%-18%]  FULL-BLEED VISUAL HERO (bg: {bg_hex}, ink: {ink_hex})",
+                "          Edge-to-Edge Frame + Minimal Title + Index Counter",
+            ],
+            [
+                f"[18%-55%] ASYMMETRIC CONTACT SHEET (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------------+  +------------------------+",
+                "          | Series 01 (35mm / Plate)     |  | Series 02 (Editorial)  |",
+                "          +------------------------------+  +------------------------+",
+            ],
+            [
+                "[55%-82%] EXHIBITION ARCHIVE & CREDITS (Sticky Year | Preview)",
+                "          Chronological Index Table      | Active Frame Preview",
+            ],
+            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
             "MOBILE (390px) — Name + [Menu]",
             "Full-Bleed Visual Hero (92svh)",
             "1-Col Editorial Plate Stream",
@@ -1021,51 +1379,56 @@ def _build_vertical_wireframe(
             "Representation & Footer",
         ]
     else:
-        nav = "DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Work · About · Inquiry"
-        hero = f"[0%-18%]  MOTION HERO STAGE (100svh, bg: {bg_hex}, ink: {ink_hex})"
-        hero_sub = "          Oversized Display H1 + Kinetic Visual Canvas + Scroll Cue"
-        sec2 = f"[18%-50%] ASYMMETRIC CASE STUDY GRID (max-w: {container_max}, gap: {grid_gap})"
-        c1, c2 = "Selected Case Study 01", "Selected Case Study 02"
-        sec3 = "[50%-80%] STUDIO MANIFESTO & CAPABILITIES (Sticky Index | Scroll Details)"
-        sec3_sub = "          Sticky Chapter Counter (01/04) | Disciplines & Outcomes"
-        mob_lines = [
+        hero_tag = "MOTION HERO STAGE" if intent.motion_level == "high" else "EDITORIAL HERO STAGE"
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Work · About"],
+            [
+                f"[0%-18%]  {hero_tag} (100svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Oversized Display H1 + Visual Canvas + Scroll Cue",
+            ],
+            [
+                f"[18%-52%] ASYMMETRIC CASE STUDY GRID (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------------+  +------------------------+",
+                "          | Selected Case Study 01       |  | Selected Case Study 02 |",
+                "          +------------------------------+  +------------------------+",
+            ],
+            [
+                "[52%-82%] STUDIO MANIFESTO & CAPABILITIES (Sticky Index | List)",
+                "          Sticky Chapter Counter         | Disciplines & Outcomes",
+            ],
+            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
             "MOBILE (390px) — Bar + [Menu]",
-            "Motion Hero (stacked, 92svh)",
+            "Hero Stage (stacked, 92svh)",
             "Selected Work (1-col stack)",
             "Capabilities Accordion / List",
             "Inquiry CTA & Footer",
         ]
 
-    desktop_box = "\n".join([
-        "┌" + "─" * 72 + "┐",
-        _b(nav),
-        "├" + "─" * 72 + "┤",
-        _b(hero),
-        _b(hero_sub),
-        "├" + "─" * 72 + "┤",
-        _b(sec2),
-        _b("          +------------------------------+  +------------------------+"),
-        _b(f"          | {c1:<28s} |  | {c2:<22s} |"),
-        _b("          +------------------------------+  +------------------------+"),
-        "├" + "─" * 72 + "┤",
-        _b(sec3),
-        _b(sec3_sub),
-        "├" + "─" * 72 + "┤",
-        _b(f"[80%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"),
-        "└" + "─" * 72 + "┘",
-    ])
-    mobile_box = "\n".join([
-        "┌" + "─" * 34 + "┐",
-        _m(mob_lines[0]),
-        "├" + "─" * 34 + "┤",
-        *[_m(line) for line in mob_lines[1:]],
-        "└" + "─" * 34 + "┘",
-    ])
-    return f"{desktop_box}\n\n{mobile_box}"
+    # N4: Dynamic box width so zero lines ever truncate
+    d_width = max(70, max(len(line) for block in d_rows for line in block))
+    m_width = max(32, max(len(line) for line in m_rows))
+
+    d_out = ["┌" + "─" * (d_width + 2) + "┐"]
+    for bi, block in enumerate(d_rows):
+        if bi > 0:
+            d_out.append("├" + "─" * (d_width + 2) + "┤")
+        for line in block:
+            d_out.append(f"│ {line:<{d_width}s} │")
+    d_out.append("└" + "─" * (d_width + 2) + "┘")
+
+    m_out = [
+        "┌" + "─" * (m_width + 2) + "┐",
+        f"│ {m_rows[0]:<{m_width}s} │",
+        "├" + "─" * (m_width + 2) + "┤",
+        *[f"│ {line:<{m_width}s} │" for line in m_rows[1:]],
+        "└" + "─" * (m_width + 2) + "┘",
+    ]
+    return "\n".join(d_out) + "\n\n" + "\n".join(m_out)
 
 
 def _compute_outer_fence(content: str) -> str:
-    """F14: Compute a Markdown backtick fence strictly longer than any backtick run inside content."""
     runs = re.findall(r"`+", content)
     max_run = max((len(r) for r in runs), default=3)
     return "`" * max(4, max_run + 1)
@@ -1080,11 +1443,8 @@ def compose_master_prompt(
     playbooks_dir: Path = DEFAULT_PLAYBOOKS_DIR,
 ) -> Dict[str, Any]:
     """
-    End-to-end grounded prompt synthesis:
-    1. Parse brief -> BriefIntent (word-boundary + negation aware)
-    2. Retrieve top-K live behavioral_journey_v2 references (hard polarity filter) + playbooks
-    3. Synthesize a coherent, original, zero-slop Master Generation Prompt (8 sections)
-    4. Validate with deterministic quality checks
+    End-to-end grounded prompt synthesis with strict WCAG contrast enforcement,
+    sanitized tokens, motion-level adaptation, playbook distillation, and zero brand leakage.
     """
     intent = parse_user_brief(brief, stack_override=stack)
     refs = retrieve_references(brief, intent=intent, top_k=top_k, db_path=db_path)
@@ -1092,41 +1452,65 @@ def compose_master_prompt(
 
     primary = refs[0]
     motion_ref = next(
-        (r for r in refs if any(k in " ".join(r.get("scroll_libs") or []).lower() for k in ("gsap", "lenis", "framer"))),
+        (r for r in refs[1:] if any(k in " ".join(r.get("scroll_libs") or []).lower() for k in ("gsap", "lenis", "framer"))),
         refs[min(1, len(refs) - 1)],
     )
     inter_ref = next(
-        (r for r in refs if r.get("hover_diffs") or r.get("nav_triggered") or r.get("subpage_paths")),
+        (r for r in refs if r["slug"] not in {primary["slug"], motion_ref["slug"]} and (r.get("hover_diffs") or r.get("nav_triggered") or r.get("subpage_paths"))),
         refs[min(2, len(refs) - 1)],
     )
 
-    # F8: Harmonize palette strictly from primary anchor + sanity-check surface & hairline border
-    bg_hex = primary["bg_hex"]
-    ink_hex = primary["ink_hex"]
-    accent_hex = primary["accent_hex"]
-    muted_hex = primary["muted_hex"]
-    surface_hex, border_hex = _harmonize_surface_and_border(
-        bg_hex, ink_hex, primary["surface_hex"], primary["border_hex"], accent_hex
+    # H7/S8: Align provenance table roles strictly with the actual references used
+    for r in refs:
+        if r["slug"] == primary["slug"]:
+            r["assigned_role"] = "Primary Visual & Token Anchor"
+        elif r["slug"] == motion_ref["slug"]:
+            r["assigned_role"] = "Motion & Easing Reference"
+        elif r["slug"] == inter_ref["slug"]:
+            r["assigned_role"] = "Interactive & Route Reference"
+        else:
+            r["assigned_role"] = "Supporting Editorial Reference"
+
+    # S1/S2/S7/H2/N2: Harmonize palette with strict WCAG contrast enforcement
+    avoid_garish = not any(k in intent.raw_brief.lower() for k in ("purple", "cyberpunk", "neon", "yellow"))
+    pal = _harmonize_palette(
+        bg_hex=primary["bg_hex"],
+        ink_hex=primary["ink_hex"],
+        surface_hex=primary["surface_hex"],
+        muted_hex=primary["muted_hex"],
+        border_hex=primary["border_hex"],
+        accent_hex=primary["accent_hex"],
+        avoid_garish_accent=avoid_garish,
     )
+    bg_hex = pal["bg_hex"]
+    ink_hex = pal["ink_hex"]
+    surface_hex = pal["surface_hex"]
+    muted_hex = pal["muted_hex"]
+    border_hex = pal["border_hex"]
+    accent_hex = pal["accent_hex"]
+    focus_ring = pal["focus_ring"]
     polarity_label = "Light-Substrate" if primary["polarity"] == "light" else "Dark-Substrate"
 
-    disp_font = primary["display_font"]
-    body_font = primary["body_font"]
-    mono_font = primary["mono_font"]
+    # S6/H4/N6/R3-1: Sanitized font stacks with vertical/mood-aware loadable pairings
+    primary_v = intent.verticals[0] if intent.verticals else "design-studio"
+    disp_font = _sanitize_font_stack(primary["display_font"], role="display", vertical=primary_v, mood_keywords=intent.mood_keywords)
+    body_font = _sanitize_font_stack(primary["body_font"], role="body", vertical=primary_v, mood_keywords=intent.mood_keywords)
+    mono_font = _sanitize_font_stack(primary["mono_font"], role="mono", vertical=primary_v, mood_keywords=intent.mood_keywords)
     h1_contract, h2_contract, body_contract = _normalize_type_scales(
         primary["h1_scale"], primary["h2_scale"], primary["body_scale"]
     )
 
-    # F10: Classify easing curves (reject ease-in for reveals!)
+    # F10/R3-3: Classify easing curves (ease-out for reveals, reject negative-y overshoot unless playful/bouncy)
+    allow_overshoot = any(k in intent.raw_brief.lower() for k in ("bouncy", "spring", "playful"))
     raw_beziers = list(dict.fromkeys((motion_ref.get("beziers") or []) + (primary.get("beziers") or [])))
-    primary_bezier, reveal_bezier = _classify_beziers(raw_beziers)
+    primary_bezier, reveal_bezier = _classify_beziers(raw_beziers, allow_overshoot=allow_overshoot)
 
-    # F9: Filter motion_libs — exclude WebGL/Three.js unless user wants WebGL; respect minimal motion
+    # F9/N5: Motion libraries gated on wants_webgl & motion_level
     raw_libs = list(dict.fromkeys((motion_ref.get("scroll_libs") or []) + (primary.get("scroll_libs") or [])))
     if not intent.wants_webgl:
         raw_libs = [l for l in raw_libs if "webgl" not in l.lower() and "three" not in l.lower()]
     if intent.motion_level == "minimal":
-        motion_libs_str = "Native CSS transitions + IntersectionObserver (restrained micro-motion only)"
+        motion_libs_str = "Native CSS transitions only (no scroll-hijacking or parallax libraries)"
     elif raw_libs:
         motion_libs_str = ", ".join(raw_libs[:3])
     elif intent.motion_level == "high":
@@ -1134,7 +1518,7 @@ def compose_master_prompt(
     else:
         motion_libs_str = "Native CSS transitions + IntersectionObserver"
 
-    # F10: Deduplicated kebab-case hover specs, guaranteed >= 2 entries
+    # S12/F10: Clean human-readable hover role names, kebab-case props, >=2 props per rule, >=2 specs
     def _clean_css_list(val: str) -> str:
         parts = [p.strip() for p in re.split(r",\s*(?![^()]*\))", (val or "").strip()) if p.strip()]
         deduped = list(dict.fromkeys(parts))
@@ -1144,63 +1528,113 @@ def compose_master_prompt(
     seen_hover_roles = set()
     for r in refs:
         for hd in (r.get("hover_diffs") or []):
-            role = hd.get("role", "cta")
-            if role in seen_hover_roles:
+            role_key = hd.get("role", "cta")
+            role_label = HOVER_ROLE_LABELS.get(role_key, role_key.replace("_", " ").title())
+            if role_label in seen_hover_roles:
                 continue
-            seen_hover_roles.add(role)
-            props = ", ".join(_camel_to_kebab(p) for p in hd["props"])
+            props_list = [
+                p for p in dict.fromkeys(_camel_to_kebab(k) for k in (hd.get("props") or []))
+                if p != "box-shadow"
+            ]
+            if len(props_list) < 2:
+                continue
+            seen_hover_roles.add(role_label)
             dur = _clean_css_list(hd.get("duration", "0.25s"))
             ease = _clean_css_list(hd.get("easing", primary_bezier))
             hover_specs.append(
-                f"  - **`{role}`**: Animate `{props}` over `{dur}` using `{ease}` (no abrupt layout shift)."
+                f"  - **{role_label}**: Animate `{', '.join(props_list)}` over `{dur}` using `{ease}` (zero layout shift)."
             )
             if len(hover_specs) >= 3:
                 break
         if len(hover_specs) >= 3:
             break
-    if "primary_cta" not in seen_hover_roles and len(hover_specs) < 2:
+    if "Primary Button" not in seen_hover_roles and len(hover_specs) < 2:
         hover_specs.append(
-            f"  - **`primary_cta`**: Animate `transform`, `background-color`, and `color` over `0.28s` using `{primary_bezier}`."
+            f"  - **Primary Button**: Animate `background-color`, `color`, and `border-color` over `0.24s` using `{primary_bezier}`."
         )
     if len(hover_specs) < 2:
         hover_specs.append(
-            f"  - **`showcase_card`**: Subtle media scale (`scale(1.03)`) inside `overflow: hidden` frame + hairline border highlight over `0.4s` using `{reveal_bezier}`."
+            f"  - **Showcase Card**: Subtle hairline border highlight (`{focus_ring}`) and smooth `opacity` / `transform` emphasis over `0.32s` using `{reveal_bezier}`."
         )
 
-    # F6/F7: Clean, strictly harmonized :root token contract (zero noisy Tailwind/oklch/duplicate passthroughs)
-    grid_pad = _sanitize_css_length(primary["grid_pad"], min_px=16.0, fallback="24px")
-    grid_gap = _sanitize_css_length(primary["grid_gap"], min_px=12.0, fallback="24px")
-    radii = _sanitize_radii(primary.get("radii") or [])[:2]
-    radii_str = ", ".join(f"`{r}`" for r in radii)
+    # H1/N3/S5/S9: Valid ascending CSS radii (no pill text in :root!), clamped container_max <= 1440px
+    container_max = _sanitize_container_max(primary["container_max"])
+    grid_pad = _sanitize_css_length(primary["grid_pad"], min_px=16.0, max_px=64.0, fallback="24px")
+    grid_gap = _sanitize_css_length(primary["grid_gap"], min_px=12.0, max_px=32.0, fallback="24px")
+    radii, has_pill_from_list = _sanitize_radii(primary.get("radii") or [])
+    has_pill = bool(primary.get("has_pill_radius") or has_pill_from_list)
+    r_sm, r_md = radii[0], radii[1]
+    max_r_px = float(re.match(r"([0-9.]+)", r_md).group(1)) * (16.0 if r_md.endswith("rem") else 1.0)
+    radius_character = "sharp, architectural" if max_r_px <= 8 else ("balanced, disciplined" if max_r_px <= 16 else "soft, tactile")
 
-    root_vars_block = "\n".join([
+    root_lines = [
         f"  --canvas-bg: {bg_hex};",
         f"  --surface-elevated: {surface_hex};",
         f"  --ink-primary: {ink_hex};",
         f"  --ink-muted: {muted_hex};",
         f"  --accent-primary: {accent_hex};",
+        f"  --focus-ring: {focus_ring};",
         f"  --hairline-border: {border_hex};",
-        f"  --container-max: {primary['container_max']};",
+        f"  --font-display: {disp_font};",
+        f"  --font-body: {body_font};",
+        f"  --font-mono: {mono_font};",
+        f"  --container-max: {container_max};",
         f"  --grid-gap: {grid_gap};",
         f"  --canvas-pad: {grid_pad};",
-        f"  --radius-sm: {radii[0]};",
-        f"  --radius-md: {radii[min(1, len(radii) - 1)]};",
+        f"  --radius-sm: {r_sm};",
+        f"  --radius-md: {r_md};",
+    ]
+    if has_pill:
+        root_lines.append("  --radius-pill: 9999px;")
+    root_lines.extend([
         f"  --ease-primary: {primary_bezier};",
         f"  --ease-reveal: {reveal_bezier};",
     ])
+    root_vars_block = "\n".join(root_lines)
+    radii_doc = f"`{r_sm}` (`--radius-sm`), `{r_md}` (`--radius-md`)" + (", `9999px` (`--radius-pill`)" if has_pill else "")
 
+    # H6/N5: Align nav_transition with intent.stack
     routes = _build_default_routes(intent)
     routes_md = "\n".join(f"  - **`{path}`**: {desc}" for path, desc in routes)
-    nav_transition = inter_ref.get("transition_type", "SPA")
-    if nav_transition == "direct":
-        nav_transition = "SPA with smooth route-exit/enter curtain or cross-fade"
+    if intent.stack and any(k in intent.stack.lower() for k in ("next.js", "react", "svelte", "nuxt", "vue")):
+        nav_transition = "Client-side soft route transitions preserving the global header/footer shell"
+    else:
+        raw_tr = inter_ref.get("transition_type", "SPA")
+        nav_transition = (
+            "SPA / soft route cross-fade preserving the global shell"
+            if raw_tr in ("SPA", "direct")
+            else "Multi-page transitions with View Transitions API cross-fade"
+        )
 
-    target_doc_h = max(3600, min(9600, int(motion_ref.get("max_scroll_height") or 5400)))
+    # S4/S8/H5/N5: Viewport-multiple pacing + motion_level branching (no parallax/kinetic copy when minimal!)
+    ref_vh_mult = max(4, min(10, int(round(int(motion_ref.get("max_scroll_height") or 5400) / 900.0))))
+    if intent.motion_level == "minimal":
+        vp_span = f"~{min(6, max(4, ref_vh_mult))} viewports"
+        rhythm_line = (
+            f"**Measured Editorial Rhythm**: Alternate generous negative-space framing with tightly bounded "
+            f"typography blocks (`max-width: {container_max}`) and hairline dividers (`1px solid {border_hex}`) so hierarchy reads cleanly without motion clutter."
+        )
+        mid_motion_block = (
+            f"  - Calm section transitions using subtle opacity fades (`0.22s {reveal_bezier}`) triggered once at `15%` intersection — zero scroll-jacking, zero parallax, and zero large translate sweeps.\n"
+            f"  - Clean sticky section navigation rail paired with a crisp `1px` reading-progress rule (`{focus_ring}`)."
+        )
+    else:
+        vp_span = f"~{max(5, ref_vh_mult)} viewports"
+        rhythm_line = (
+            f"**Tactile Grid & Rhythm**: Alternate full-bleed kinetic visual moments with tightly bounded "
+            f"editorial typography blocks (`max-width: {container_max}`) so each vertical chapter has distinct pacing."
+        )
+        mid_motion_block = (
+            f"  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.08s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection.\n"
+            f"  - Sticky left-rail chapter indicator during the capabilities/editorial band, paired with a `1px` progress indicator (`{focus_ring}`).\n"
+            f"  - Subtle media parallax (`±5%` vertical travel inside `overflow: hidden` frames) using compositor-only `transform: translate3d(...)`."
+        )
+
     hero_directive = {
         "choreographed-motion-hero": (
             f"Full-viewport (`100svh`) choreographed motion hero: masked display headline line-by-line reveal "
-            f"(`translateY(110%) -> 0` over `0.85s` with `{reveal_bezier}`), ambient kinetic visual/media stage "
-            f"that responds smoothly to scroll progress (`0% -> 18%`), and a crisp single-row fixed header "
+            f"(`translateY(105%) -> 0` over `0.8s` with `{reveal_bezier}`), ambient kinetic visual/media stage "
+            f"responding smoothly to initial scroll (`0% -> 18%`), and a crisp single-row fixed header "
             f"(`height: 64px`, hairline bottom border `{border_hex}` appearing after `scrollY > 40px`)."
         ),
         "webgl-interactive-hero": (
@@ -1209,14 +1643,32 @@ def compose_master_prompt(
             f"to a high-craft CSS/SVG composition when WebGL or reduced-motion is active."
         ),
         "editorial-product-hero": (
-            f"Asymmetric editorial product hero (`100svh` max) pairing oversized display typography with a "
+            f"Asymmetric editorial product hero (`min-height: 88svh`) pairing oversized display typography with a "
             f"high-resolution hero product frame, tactile hairline framing (`1px solid {border_hex}`), and a single high-contrast primary CTA."
         ),
         "editorial-architectural-hero": (
-            f"Precision architectural hero (`min-height: 92svh`) anchored by generous negative space, crisp "
-            f"modular grid guides, oversized display typography (`{disp_font}`), and restrained scroll-linked parallax."
+            f"Precision architectural hero (`min-height: 88svh`) anchored by generous negative space, crisp "
+            f"modular grid guides, and oversized display typography (`--font-display`)."
         ),
     }[intent.hero_style]
+
+    # R3-4: Imperative, domain-matched playbook directives (never raw meta headings)
+    vertical_playbook_directives: Dict[str, str] = {
+        "design-studio": "Enforce asymmetric editorial grids with high-contrast typographic hierarchy and aspect-ratio-locked case-study media.",
+        "agency": "Balance kinetic showcase pacing with crisp capability tables, hairline framing, and instant inquiry conversion paths.",
+        "ecommerce": "Keep product discovery filters, variant selection, and sticky purchase actions synchronized with zero layout shift.",
+        "fashion": "Frame editorial lookbook photography with generous negative space, crisp 1px hairlines, and frictionless size/bag drawers.",
+        "ai-tech": "Segregate interactive WebGL/canvas pointer layers from crisp HUD typography, technical specs, and deterministic telemetry overlays.",
+        "saas": "Pair clear product-architecture visuals with keyboard-accessible interactive tabs, tabular-num metrics, and uncluttered density.",
+        "photography": "Prioritize edge-to-edge visual framing, restrained captions, and chronological archive indexes without heavy UI chrome.",
+        "architecture": "Use strict modular grid elevation lines, generous margins, and restrained serif/monoline typographic annotations.",
+    }
+    directive = vertical_playbook_directives.get(primary_v, "")
+    playbook_mandate = f"\n  - **Domain Playbook Discipline**: {directive}" if (playbooks and directive) else ""
+
+    # N5: Stack-agnostic CSS aspect-ratio unless Tailwind is explicitly in intent.stack
+    use_tailwind = bool(intent.stack and "tailwind" in intent.stack.lower())
+    aspect_spec = "`aspect-[4/3]` / `aspect-[16/10]`" if use_tailwind else "`aspect-ratio: 4 / 3` / `16 / 10`"
 
     if intent.stack:
         stack_block = (
@@ -1225,7 +1677,7 @@ def compose_master_prompt(
         )
     else:
         stack_block = (
-            f"- **Target Implementation Stack**: Stack-agnostic — implement cleanly in the user's chosen frontend framework (e.g., React/Next.js + Tailwind CSS, Astro, or semantic HTML/CSS/JS) preserving the exact `:root` token contract, grid geometry, and easing curves above.\n"
+            f"- **Target Implementation Stack**: Stack-agnostic — implement cleanly in the user's chosen frontend framework (e.g., React/Next.js, Astro, SvelteKit, or semantic HTML/CSS/JS) preserving the exact `:root` token contract, grid geometry, and easing curves above.\n"
             f"- **Motion Engine**: Wire `{motion_libs_str}` with a mandatory `prefers-reduced-motion: reduce` guard."
         )
 
@@ -1238,20 +1690,22 @@ def compose_master_prompt(
     vertical_display = ", ".join(VERTICAL_LABELS.get(v, v.replace("-", " ").title()) for v in intent.verticals[:2])
     hero_display = intent.hero_style.replace("-", " ").title().replace("Webgl", "WebGL")
     wireframe_block = _build_vertical_wireframe(
-        intent, bg_hex, ink_hex, surface_hex, primary["container_max"], grid_gap
+        intent, bg_hex, ink_hex, surface_hex, container_max, grid_gap
     )
 
-    fenced_prompt = f"""# Master Zero-Shot Frontend Generation Prompt
+    # S10/H8/N7: Sanitize blueprint-derived body first, then insert user brief untouched via sentinel
+    brief_sentinel = "__USER_BRIEF_SENTINEL__"
+    raw_fenced = f"""# Master Zero-Shot Frontend Generation Prompt
 
-> **User Brief**: {intent.raw_brief}
+> **User Brief**: {brief_sentinel}
 > **Synthesized Design Archetype**: {polarity_label} · {vertical_display} · {hero_display}
 
 ## 1. Visual Persona, Brand Positioning & Anti-AI-Slop Mandates
-- **Original Identity**: Create an original, cohesive brand identity and authentic domain-specific copy tailored strictly to the user's brief (`{intent.raw_brief}`). Never use Latin placeholder copy or third-party brand names.
+- **Original Identity**: Create an original, cohesive brand identity and authentic domain-specific copy tailored strictly to the user's brief (`{brief_sentinel}`). Never use Latin placeholder copy or third-party brand names.
 - **Anti-AI-Slop Mandates**:
   - **Zero generic SaaS clichés**: No purple-blue hero gradients, no soft floating 3-column feature cards with drop shadows, no generic stock icons, and no unmotivated glassmorphism blobs.
-  - **Chromatic Discipline**: Enforce strict `{polarity_label.lower()}` polarity (`{bg_hex}` primary canvas, `{ink_hex}` primary ink, `{surface_hex}` elevated surface, `{accent_hex}` restrained interactive accent) with `1px solid {border_hex}` structural hairlines instead of heavy box-shadows.
-  - **Tactile Grid & Rhythm**: Alternate full-bleed kinetic visual moments with tightly bounded editorial typography blocks (`max-width: {primary['container_max']}`) so every scroll chapter has distinct visual pacing.
+  - **Chromatic Discipline**: Enforce strict `{polarity_label.lower()}` polarity (`{bg_hex}` primary canvas, `{ink_hex}` primary ink, `{surface_hex}` elevated surface, `{accent_hex}` interactive accent, `{focus_ring}` high-contrast focus ring) with `1px solid {border_hex}` structural hairlines instead of heavy box-shadows.
+  - {rhythm_line}{playbook_mandate}
 
 ## 2. Harmonized Design Token Contract (`:root`)
 ```css
@@ -1259,14 +1713,15 @@ def compose_master_prompt(
 {root_vars_block}
 }}
 ```
-- **Semantic Color Contract**:
+- **Semantic Color Contract (WCAG 2.1 Verified)**:
   - Primary Canvas Substrate: `{bg_hex}`
   - Elevated Surface / Secondary Panel: `{surface_hex}`
-  - Primary Typography Ink: `{ink_hex}` (minimum WCAG AA contrast against `{bg_hex}`)
-  - Secondary / Muted Copy: `{muted_hex}`
-  - Interactive Accent / Focus State: `{accent_hex}`
+  - Primary Typography Ink: `{ink_hex}` (`{wcag_contrast(ink_hex, bg_hex):.2f}:1` vs canvas — WCAG AA/AAA)
+  - Secondary / Muted Copy: `{muted_hex}` (`{wcag_contrast(muted_hex, bg_hex):.2f}:1` vs canvas — WCAG AA)
+  - Interactive Accent: `{accent_hex}` (`{wcag_contrast(accent_hex, bg_hex):.2f}:1` vs canvas)
+  - Focus Ring & Progress Indicator: `{focus_ring}` (`{wcag_contrast(focus_ring, bg_hex):.2f}:1` vs canvas)
   - Structural Hairline Border: `{border_hex}`
-- **Corner Radius Scale**: {radii_str} (keep radii sharp and consistent across cards, buttons, and media frames).
+- **Corner Radius Scale**: {radii_doc} — keep radii {radius_character} and consistent across cards, buttons, and media frames.
 
 ## 3. Typography & Editorial Hierarchy Contract
 - **Font Pairing**: {typo_line}
@@ -1277,7 +1732,7 @@ def compose_master_prompt(
   - **Index / Metadata (`mono` / `label`)**: `0.75rem`–`0.8125rem`, uppercase or tabular-nums (`font-variant-numeric: tabular-nums`), `0.06em` tracking, `{muted_hex}`.
 
 ## 4. Spatial Grid, Viewport Geometry & Responsive Reflow (`1440px` → `390px`)
-- **Desktop (`1440×900`)**: `max-width: {primary['container_max']}`, lateral padding `{grid_pad}`, modular 12-column CSS Grid with `gap: {grid_gap}`.
+- **Desktop (`1440×900`)**: `max-width: {container_max}`, lateral padding `{grid_pad}`, modular 12-column CSS Grid with `gap: {grid_gap}`.
 - **Mobile (`390×844`)**: Single-column fluid stack, `16px`–`20px` lateral padding, touch targets `>= 44×44px`, full-screen or slide-over nav drawer triggered from a compact fixed top bar.
 
 ### Structural Layout Schematic (Desktop `1440px` & Mobile `390px`)
@@ -1286,32 +1741,32 @@ def compose_master_prompt(
 ```
 
 ## 5. Top-to-Bottom Scroll Choreography & Motion Physics
-- **Scroll Architecture**: Smooth vertical progression spanning `~{target_doc_h}px` across **5–7 distinct viewport chapters** using `{motion_libs_str}` (driver strategy: `{motion_ref['scroll_driver']}`).
+- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct content bands using `{motion_libs_str}` (motion intensity: `{intent.motion_level}`).
 - **Hero Stage (`0% → 18%`)**: {hero_directive}
-- **Mid-Page Chapters (`18% → 80%`)**:
-  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(28px) -> 0`, stagger `0.08s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection.
-  - Sticky left-rail index / chapter counter (`01 / 04`) during the editorial/specs band, paired with hairline progress indicator (`1px`, `{accent_hex}`).
-  - Subtle image parallax (`±6%` vertical travel inside `overflow: hidden` media containers) with zero scroll-jank (`transform: translate3d(...)` only).
-- **Footer Arrival (`80% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `{border_hex}`).
-- **Primary Easing Curves**: `{reveal_bezier}` (hero & scroll reveals — ease-out deceleration), `{primary_bezier}` (interactive controls & state transitions).
+- **Mid-Page Chapters (`18% → 82%`)**:
+{mid_motion_block}
+- **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `{border_hex}`).
+- **Primary Easing Curves**: `{reveal_bezier}` (hero & section reveals — ease-out deceleration), `{primary_bezier}` (interactive controls & state transitions).
 
 ## 6. Interactive Micro-Physics & Component States
-- **Navigation Drawer / Menu**: Fixed top bar with desktop inline links + accessible mobile/full-screen menu toggle. Opening animates a crisp curtain/fade (`0.35s {reveal_bezier}`), traps focus, and closes reliably via `Escape`, close button, or backdrop click.
+- **Navigation Drawer / Menu**: Fixed top bar with desktop inline links + accessible mobile/full-screen menu toggle. Opening animates a crisp curtain/fade (`0.3s {reveal_bezier}`), traps focus, and closes reliably via `Escape`, close button, or backdrop click.
 - **Measured Hover Physics**:
 {chr(10).join(hover_specs)}
 - **Interactive Controls**: Include tactile tab/filter switching with animated underline/pill indicator and keyboard arrow/Enter accessibility; zero jarring full-page reflows.
 
 ## 7. Multi-Page Route Architecture & Transitions
-- **Navigation Transition Pattern**: `{nav_transition}` — preserve the global header/footer shell and design tokens across routes with smooth `250ms–400ms` exit/enter transitions.
+- **Navigation Transition Pattern**: `{nav_transition}` — preserve the global header/footer shell and design tokens across routes with smooth `220ms–350ms` transitions.
 - **Core Routes to Scaffold**:
 {routes_md}
 
 ## 8. Technical Deliverables & Implementation Constraints
 {stack_block}
-- **Performance & Accessibility**: Lazy-load below-the-fold media with explicit aspect ratios (`aspect-[4/3]`, `aspect-[16/10]`) to prevent CLS, keep all interactive elements keyboard-focusable with visible `{accent_hex}` focus rings, and animate only compositor-friendly properties (`transform`, `opacity`, `clip-path`).
-- **Verification Checklist**: Confirm `1440×900` desktop and `390×844` mobile layouts have zero horizontal overflow, clean scroll progression from Hero (`0%`) to Footer (`100%`), working nav drawer + Escape close, and exact adherence to the `:root` palette and typography contract above."""
+- **Performance & Accessibility**: Lazy-load below-the-fold media with explicit aspect ratios ({aspect_spec}) to prevent CLS, keep all interactive elements keyboard-focusable with visible `{focus_ring}` focus rings (`>= 3:1` contrast), and animate only compositor-friendly properties (`transform`, `opacity`, `clip-path`).
+- **Verification Checklist**: Confirm `1440×900` desktop and `390×844` mobile layouts have zero horizontal overflow, clean vertical progression from Hero (`0%`) to Footer (`100%`), working nav drawer + Escape close, and exact adherence to the `:root` palette and typography contract above."""
 
-    fenced_prompt = _sanitize_brand_leaks(fenced_prompt, refs)
+    fenced_prompt = _sanitize_brand_leaks(raw_fenced, refs, user_brief=intent.raw_brief).replace(
+        brief_sentinel, intent.raw_brief
+    )
     outer_fence = _compute_outer_fence(fenced_prompt)
 
     ref_rows = []
@@ -1327,12 +1782,18 @@ def compose_master_prompt(
             f"`{r['match_score']:.2f}` | [Blueprint]({rel_bp}) · [Desktop WebP]({rel_dj}) · [Mobile WebP]({rel_mj}) |"
         )
     pb_links = ", ".join(f"[{pb['title']}]({pb['rel_path']})" for pb in playbooks) or "None"
+    conf_note = (
+        f"\n> **Reference Match Confidence**: Moderate (`top_score={primary['match_score']:.2f} < 1.25`) — use references for structural layout and responsive rhythm while tailoring brand mood directly to the user brief."
+        if float(primary.get("match_score") or 0.0) < 1.25
+        else ""
+    )
 
     full_markdown = f"""# Composed UI Generation Prompt
 
 > **User Brief**: {intent.raw_brief}  
 > **Parsed Intent**: polarity=`{intent.polarity or 'auto'}`, motion=`{intent.motion_level}`, hero=`{intent.hero_style}`, verticals=`{', '.join(intent.verticals)}`, stack=`{intent.stack or 'stack-agnostic'}`  
-> **Matched Playbooks**: {pb_links}
+> **Matched Playbooks**: {pb_links}  
+> **Note**: Reference links below are relative to the `fleet/` repository root. Attach `desktop-journey.webp` and `mobile-journey.webp` when invoking a multimodal coding model.{conf_note}
 
 ## Grounded Reference Inspirations (Verified Live `behavioral_journey_v2` Catalog)
 
@@ -1366,17 +1827,21 @@ def validate_composed_prompt(
     wiki_targets_dir: Path = DEFAULT_FLEET_WIKI_DIR,
 ) -> Dict[str, Any]:
     """
-    Deterministic quality gate for synthesized UI prompts:
-    - Verifies polarity match (bg_hex luma matches requested light/dark polarity)
-    - Verifies zero leaked reference brand names/domains/slugs inside fenced prompt
-    - Verifies zero generic AI-slop phrases
-    - Verifies all 8 required sections, >= 100 lines, valid :root tokens, hexes, cubic-bezier
-    - Verifies all cited reference desktop/mobile WebP filmstrips exist on disk
+    S1/S2/S5/S9/S10/S11/H1/N2/N3/N4: Comprehensive deterministic quality gate:
+    - All 8 sections, >= 100 lines, valid :root CSS syntax, cubic-bezier(), 1440px/390px specs
+    - Strict polarity luma match
+    - Strict WCAG 2.1 contrast checks (ink >= 4.5:1, muted >= 4.5:1 on bg & surface, focus_ring >= 3.0:1)
+    - Ascending valid CSS radii (--radius-sm <= --radius-md, zero "(pill)" in :root)
+    - Container max-width <= 1440px
+    - Minimal-motion consistency (zero parallax/kinetic sweeps when motion_level == "minimal")
+    - Zero generic AI-slop phrases, zero "[reference-pattern]" placeholders, zero leaked reference brand/domain tokens
+    - All cited reference desktop/mobile WebP filmstrips exist on disk
     """
     issues: List[str] = []
     fenced = result.get("fenced_prompt") or ""
     intent = result.get("intent") or {}
     refs = result.get("references") or []
+    user_brief = intent.get("raw_brief") or result.get("brief") or ""
 
     lines = fenced.splitlines()
     if len(lines) < 100:
@@ -1402,22 +1867,86 @@ def validate_composed_prompt(
         issues.append("Missing concrete cubic-bezier() easing curve")
     if "1440" not in fenced or "390" not in fenced:
         issues.append("Missing explicit 1440px desktop / 390px mobile responsive specs")
+    if "[reference-pattern]" in fenced:
+        issues.append("Unsanitized '[reference-pattern]' placeholder leaked into fenced prompt")
+
+    # Parse :root tokens for strict CSS, polarity, WCAG contrast, radii, and container checks
+    def _root_val(name: str) -> Optional[str]:
+        m = re.search(rf"^\s*{re.escape(name)}:\s*([^;\n]+);", fenced, re.M)
+        return m.group(1).strip() if m else None
+
+    bg_val = _root_val("--canvas-bg")
+    surf_val = _root_val("--surface-elevated")
+    ink_val = _root_val("--ink-primary")
+    muted_val = _root_val("--ink-muted")
+    focus_val = _root_val("--focus-ring")
+    r_sm_val = _root_val("--radius-sm")
+    r_md_val = _root_val("--radius-md")
+    cmax_val = _root_val("--container-max")
 
     req_pol = intent.get("polarity")
-    bg_m = re.search(r"--canvas-bg:\s*(#[0-9a-fA-F]{3,8})", fenced)
-    if req_pol and bg_m:
-        luma = hex_luma(bg_m.group(1))
+    if req_pol and bg_val:
+        luma = hex_luma(bg_val)
         if req_pol == "light" and luma < 110.0:
-            issues.append(f"Polarity violation: user requested light mode, got dark canvas {bg_m.group(1)} (luma={luma:.1f})")
+            issues.append(f"Polarity violation: user requested light mode, got dark canvas {bg_val} (luma={luma:.1f})")
         elif req_pol == "dark" and luma >= 110.0:
-            issues.append(f"Polarity violation: user requested dark mode, got light canvas {bg_m.group(1)} (luma={luma:.1f})")
+            issues.append(f"Polarity violation: user requested dark mode, got light canvas {bg_val} (luma={luma:.1f})")
 
+    if bg_val and ink_val and wcag_contrast(ink_val, bg_val) < 4.5:
+        issues.append(f"WCAG AA failure: --ink-primary {ink_val} on {bg_val} = {wcag_contrast(ink_val, bg_val)}:1 (<4.5:1)")
+    if bg_val and muted_val and wcag_contrast(muted_val, bg_val) < 4.5:
+        issues.append(f"WCAG AA failure: --ink-muted {muted_val} on {bg_val} = {wcag_contrast(muted_val, bg_val)}:1 (<4.5:1)")
+    if surf_val and muted_val and wcag_contrast(muted_val, surf_val) < 4.5:
+        issues.append(f"WCAG AA failure: --ink-muted {muted_val} on surface {surf_val} = {wcag_contrast(muted_val, surf_val)}:1 (<4.5:1)")
+    if bg_val and focus_val and wcag_contrast(focus_val, bg_val) < 3.0:
+        issues.append(f"WCAG non-text failure: --focus-ring {focus_val} on {bg_val} = {wcag_contrast(focus_val, bg_val)}:1 (<3.0:1)")
+    if bg_val and surf_val and abs(hex_luma(surf_val) - hex_luma(bg_val)) < 8.0:
+        issues.append(f"Invisible surface lift: --surface-elevated ({surf_val}) too close to --canvas-bg ({bg_val})")
+    bord_val = _root_val("--hairline-border")
+    if bg_val and bord_val and abs(hex_luma(bord_val) - hex_luma(bg_val)) < 18.0:
+        issues.append(f"Invisible hairline border: --hairline-border ({bord_val}) too close to --canvas-bg ({bg_val})")
+
+    # R2-1/R2-2: Validate font tokens (no emoji/symbol fonts, no quoted CSS generic families)
+    for ftok in ("--font-display", "--font-body", "--font-mono"):
+        fval = _root_val(ftok) or ""
+        if any(bad in fval.lower() for bad in BANNED_FONT_SUBSTRINGS):
+            issues.append(f"Banned emoji/icon font in {ftok}: {fval}")
+        for gen in CSS_GENERIC_FAMILIES:
+            if f"'{gen}'" in fval.lower() or f'"{gen}"' in fval.lower():
+                issues.append(f"Quoted CSS generic keyword '{gen}' in {ftok}: {fval}")
+
+    if r_sm_val and r_md_val:
+        if "(" in r_sm_val or "(" in r_md_val:
+            issues.append(f"Invalid CSS radius syntax in :root: sm={r_sm_val}, md={r_md_val}")
+        else:
+            sm_m = re.fullmatch(r"([0-9.]+)(px|rem)", r_sm_val)
+            md_m = re.fullmatch(r"([0-9.]+)(px|rem)", r_md_val)
+            if sm_m and md_m:
+                sm_px = float(sm_m.group(1)) * (16.0 if sm_m.group(2) == "rem" else 1.0)
+                md_px = float(md_m.group(1)) * (16.0 if md_m.group(2) == "rem" else 1.0)
+                if sm_px > md_px:
+                    issues.append(f"Inverted radius tokens: --radius-sm ({r_sm_val}) > --radius-md ({r_md_val})")
+
+    if cmax_val:
+        cm = re.fullmatch(r"([0-9.]+)(px|rem)", cmax_val)
+        if not cm:
+            issues.append(f"Invalid --container-max CSS length: {cmax_val}")
+        else:
+            cpx = float(cm.group(1)) * (16.0 if cm.group(2) == "rem" else 1.0)
+            if cpx > 1440.0:
+                issues.append(f"--container-max ({cmax_val}) exceeds 1440px desktop viewport")
+
+    # Minimal-motion consistency check
     low_fenced = fenced.lower()
+    if intent.get("motion_level") == "minimal":
+        if "±5% vertical travel" in low_fenced or "full-bleed kinetic visual moments" in low_fenced:
+            issues.append("Minimal-motion brief contains contradictory parallax/kinetic directives")
+
     for phrase in BANNED_SLOP_PHRASES:
         if phrase in low_fenced:
             issues.append(f"Generic AI-slop phrase detected: '{phrase}'")
 
-    for tok in _brand_leak_tokens(refs):
+    for tok in _brand_leak_tokens(refs, exclude_text=user_brief):
         if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", fenced, re.I):
             issues.append(f"Leaked reference brand/domain token inside fenced prompt: {tok}")
 

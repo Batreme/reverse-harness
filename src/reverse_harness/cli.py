@@ -179,7 +179,7 @@ def index_prompts(
 def compose(
     brief: str = typer.Argument(..., help="Natural-language app/UI brief (e.g. 'cool, modern, light, motion hero app for my design studio')"),
     stack: Optional[str] = typer.Option(None, "--stack", "-s", help="Optional target frontend stack (default: stack-agnostic)"),
-    top_k: int = typer.Option(4, "--top-k", "-k", help="Number of verified live reference targets to retrieve"),
+    top_k: int = typer.Option(4, "--top-k", "-k", min=1, help="Number of verified live reference targets to retrieve"),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional path to write the composed Markdown prompt"),
     as_json: bool = typer.Option(False, "--json", help="Output structured JSON instead of Markdown"),
 ):
@@ -187,7 +187,11 @@ def compose(
     import json as _json
     from reverse_harness.prompt_composer import compose_master_prompt
 
-    res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k)
+    try:
+        res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        Console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
     val = res["validation"]
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
