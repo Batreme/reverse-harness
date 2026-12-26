@@ -1,17 +1,30 @@
 """
-Grounded UI Prompt Composer (`ui-prompt-composer`).
+Grounded UI Prompt Composer (`ui-prompt-composer`) — Motion & Creative Remix Edition.
 
 Indexes all verified live `behavioral_journey_v2` target blueprints, `behavior.json`
 telemetry, and `computed_styles.json` tokens into a hybrid SQLite + `sqlite-vec`
-profile store, retrieves the top-K matching real-world references for any natural-language
-user brief, and synthesizes a coherent, self-contained, zero-AI-slop Master Generation
-Prompt tailored to the user's app (with WCAG contrast verification and zero third-party
-brand/domain leakage).
+profile store, filters/down-ranks low-signal or polluted captures, retrieves the
+top-K matching real-world references for any natural-language user brief, and
+synthesizes a coherent, original, zero-AI-slop Master Generation Prompt tailored
+to the user's app — complete with:
+  - Dynamic Hero Choreography (`0ms -> 1200ms` staged timeline, 6 hero archetypes,
+    masked kinetic typography, interactive focal stage, scroll exit, mobile/reduced-motion)
+  - Idiomatic Framer Motion (`motion/react`) & multi-stack motion physics (calibrated
+    springs, typed `variants`, `useScroll`+`useTransform`+`useSpring`, `layoutId`,
+    `<AnimatePresence mode="wait">`, `whileInView` `once: true, amount: 0.2`,
+    `<MotionConfig reducedMotion="user">`, GPU compositor mandates)
+  - 4-Slot Multi-Reference Creative Remix Engine (warm materiality substrates,
+    error-free domain-coherent accents, 12-vertical typography pairings, 8 distinct
+    spatial layout archetypes, real playbook recipe distillation, and a bespoke
+    Signature Interactive Centerpiece — never cloning a single reference)
+  - Strict WCAG 2.1 contrast verification, zero brand/domain leakage, and deterministic
+    Part A quality validation.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import sqlite3
@@ -36,57 +49,96 @@ DEFAULT_PLAYBOOKS_DIR = DEFAULT_FLEET_WIKI_DIR.parent / "playbooks"
 
 _EMBED_MODEL: Optional[TextEmbedding] = None
 
+VALID_MOTION_ENGINES = (
+    "framer-motion",
+    "framer-lenis",
+    "r3f-framer",
+    "gsap-lenis",
+    "css-scroll",
+    "css-minimal",
+)
+
+HERO_ARCHETYPES = (
+    "kinetic-editorial-stage",
+    "dual-tone-split-hero",
+    "webgl-spatial-cockpit",
+    "atelier-product-spotlight",
+    "full-bleed-optical-frame",
+    "interactive-telemetry-stage",
+)
+
+LAYOUT_ARCHETYPES = (
+    "asymmetric-kinetic-studio",
+    "dual-tone-atelier-split",
+    "spatial-webgl-cockpit",
+    "floating-dock-gallery",
+    "luxury-atelier-commerce",
+    "tectonic-architectural-grid",
+    "interactive-saas-workbench",
+    "pinned-narrative-showcase",
+)
+
 # Vertical keyword taxonomy (domain-specific phrases; compiled with word-boundary regexes)
 VERTICAL_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "design-studio": (
         "design studio", "creative studio", "brand studio", "branding studio", "digital studio",
         "design agency", "creative agency", "brand agency", "art direction", "branding",
         "graphic design", "motion design", "interaction design", "product design", "web design",
-        "visual identity", "design practice",
+        "visual identity", "design practice", "brand identity", "typography studio", "type foundry",
     ),
     "agency": (
         "agency", "digital agency", "creative agency", "consultancy", "collective",
         "client work", "case study", "case studies", "selected work", "creative direction",
+        "production studio", "advertising", "brand strategy", "communications",
     ),
     "photography": (
         "photography", "photographer", "film", "cinema", "cinematography", "director",
         "35mm", "editorial photo", "photo gallery", "lookbook", "video production",
+        "filmmaker", "documentary", "still photography", "visual artist",
     ),
     "architecture": (
-        "architecture", "architect", "architectural", "interior design", "spatial design",
-        "real estate", "residence", "urban", "furniture", "industrial design",
+        "architecture", "architect", "architects", "architectural", "interior design",
+        "interiors", "spatial design", "real estate", "residence", "residences", "urban",
+        "furniture", "industrial design", "pavilion", "building design", "landscape design",
+        "masterplan", "structural engineering",
     ),
     "ecommerce": (
         "ecommerce", "e-commerce", "online store", "storefront", "shop", "boutique",
         "product catalog", "merch", "cart", "apparel", "jewelry", "skincare", "beverage",
-        "ceramics", "pottery", "handmade", "goods", "homeware",
+        "ceramics", "stoneware", "pottery", "handmade", "goods", "homeware", "fragrance",
+        "watches", "eyewear", "cosmetics", "collection", "atelier",
     ),
     "saas": (
         "saas", "platform", "software", "dashboard", "workflow", "workspace", "analytics",
-        "developer", "api", "cloud", "enterprise", "fintech", "productivity",
+        "developer", "devtools", "api", "cloud", "enterprise", "fintech", "productivity",
+        "infrastructure", "observability", "automation", "crm", "billing", "database",
     ),
     "ai-tech": (
         "ai", "artificial intelligence", "llm", "autonomous", "robotics", "defense",
         "aerospace", "hardware", "quantum", "machine learning", "neural", "web3", "crypto",
+        "biotech", "semiconductor", "compute", "drone", "telemetry", "sensor",
     ),
     "portfolio": (
         "portfolio", "personal site", "freelance", "creative developer", "creative engineer",
-        "selected projects", "resume", "cv",
+        "selected projects", "resume", "cv", "independent designer", "solo designer",
     ),
     "editorial": (
         "magazine", "journal", "publication", "newspaper", "essay", "storytelling",
-        "archive", "book", "press",
+        "archive", "book", "press", "monograph", "publishing", "editorial platform",
     ),
     "fashion": (
         "fashion", "streetwear", "couture", "runway", "garment", "clothing", "eyewear",
+        "knitwear", "tailoring", "menswear", "womenswear", "ready-to-wear", "luxury fashion",
     ),
     "food-hospitality": (
-        "restaurant", "hotel", "hospitality", "cafe", "coffee", "wine", "bakery", "culinary",
-        "travel", "resort", "wellness", "spa", "pilates", "barre", "yoga",
+        "restaurant", "hotel", "hospitality", "cafe", "coffee", "wine", "winery", "bakery",
+        "culinary", "travel", "resort", "wellness", "spa", "pilates", "barre", "yoga",
+        "bistro", "dining", "roastery", "brewery", "spirits",
     ),
     "culture-art": (
         "museum", "exhibition", "artist", "sculpture", "music", "band", "festival",
-        "theater", "concert", "nonprofit", "foundation",
+        "theater", "theatre", "concert", "nonprofit", "foundation", "gallery", "cultural",
+        "symphony", "opera", "biennale", "art space",
     ),
 }
 
@@ -107,23 +159,37 @@ VERTICAL_LABELS: Dict[str, str] = {
 
 LIGHT_KEYWORDS = (
     "light", "light mode", "bright", "white", "off-white", "bone", "ivory", "paper",
-    "airy", "clean white", "light-substrate", "daylight", "alabaster",
+    "airy", "clean white", "light-substrate", "daylight", "alabaster", "linen", "washi",
+    "sandstone", "warm paper",
 )
 DARK_KEYWORDS = (
     "dark", "dark mode", "obsidian", "noir", "black", "midnight", "pitch-black",
-    "pitch black", "cyberpunk", "neon", "moody dark", "charcoal", "night",
+    "pitch black", "cyberpunk", "neon", "moody dark", "charcoal", "night", "carbon",
 )
-# S3: Drop bare "motion"/"dynamic"/"scroll"/"animated" so "minimal/subtle/zero motion" isn't hijacked
 HIGH_MOTION_KEYWORDS = (
-    "motion hero", "kinetic", "gsap", "lenis", "scroll-driven", "parallax",
-    "interactive hero", "fluid motion", "choreographed", "3d", "webgl", "three.js", "shader",
+    "motion hero", "dynamic hero", "animated hero", "hero motion", "hero animation",
+    "kinetic", "gsap", "lenis",
+    "scroll-driven", "scroll choreography", "parallax", "interactive hero",
+    "interactive showcase", "fluid motion", "choreographed", "magnetic",
+    "spring physics", "micro-interactions", "3d", "webgl", "three.js", "shader",
 )
 MINIMAL_MOTION_PHRASES = (
     "zero motion", "no motion", "no animation", "subtle motion", "minimal motion",
     "minimalist", "minimal", "static", "calm", "austere", "quiet", "still",
 )
+EXPLICIT_ZERO_MOTION_RE = re.compile(
+    r"\b(?:zero|no|without|disable|motionless)\s+(?:motion|animation|animations)\b"
+    r"|\bstatic\s+(?:site|page|website|portfolio|storefront)\b"
+    r"|\bcalm\s+static\b",
+    re.I,
+)
+EXPLICIT_SUBTLE_MOTION_RE = re.compile(
+    r"\b(?:subtle|minimal|calm|quiet|gentle|restrained)\s+motion\b",
+    re.I,
+)
 WEBGL_KEYWORDS = (
-    "webgl", "three.js", "threejs", "3d", "shader", "glsl", "canvas hero", "interactive 3d",
+    "webgl", "three.js", "threejs", "r3f", "react three fiber", "3d", "shader",
+    "glsl", "canvas hero", "interactive 3d",
 )
 STACK_PATTERNS: List[Tuple[str, str]] = [
     (r"\bnext\.?js\b", "Next.js (App Router) + TypeScript + Tailwind CSS"),
@@ -142,6 +208,8 @@ BANNED_SLOP_PHRASES = (
     "stunning user experience",
     "cutting-edge solution",
     "elevate your brand",
+    "elevate your workflow",
+    "seamless digital experience",
 )
 
 COMMON_SLUG_WORDS = {
@@ -150,9 +218,26 @@ COMMON_SLUG_WORDS = {
     "about", "index", "store", "brand", "collective", "gallery", "project", "projects",
     "luxury", "minimal", "editorial", "modern", "classic", "ceramics", "robotics",
     "hardware", "platform", "software", "motion", "portfolio", "archive", "craft",
+    "architecture", "spatial", "stoneware", "atelier", "swiss", "practice", "commerce",
 }
 
-# Known open-source / Google Fonts / system stacks with safe CSS fallbacks (S6/H4/N6)
+# Raw browser/error/Bootstrap/cookie/platform-default hexes that must NOT leak as brand accents unless requested
+NOISY_RAW_ACCENTS = {
+    "#ff0000", "#f00", "#0000ff", "#00f", "#0000ee", "#0d6efd",
+    "#008300", "#00ff00", "#ff00ff", "#ff3535", "#dc3545", "#198754",
+    "#0082f3", "#1990c6", "#0038ff", "#007bff", "#0091f2", "#0099ff",
+}
+NOISY_ACCENT_SOURCE_RE = re.compile(
+    r"error|invalid|danger|alert|remove|delete|visited|warning|woocommerce|toastify|cookie|consent|bootstrap|\bbs\b",
+    re.I,
+)
+PRELOADER_TEXT_RE = re.compile(
+    r"click\s+anywhere\s+to\s+(?:enter|boot|start|continue)|enter\s+with\s+sound|"
+    r"loading\s+experience|please\s+wait\s*\.\.\.|initializing\s+experience",
+    re.I,
+)
+
+# Known open-source / Google Fonts / system stacks with safe CSS fallbacks
 KNOWN_FONT_FALLBACKS: Dict[str, str] = {
     "inter": "'Inter', system-ui, -apple-system, sans-serif",
     "inter tight": "'Inter Tight', system-ui, -apple-system, sans-serif",
@@ -171,20 +256,24 @@ KNOWN_FONT_FALLBACKS: Dict[str, str] = {
     "open sans": "'Open Sans', system-ui, -apple-system, sans-serif",
     "montserrat": "'Montserrat', system-ui, sans-serif",
     "outfit": "'Outfit', system-ui, sans-serif",
+    "barlow": "'Barlow', system-ui, sans-serif",
     "newsreader": "'Newsreader', Georgia, 'Times New Roman', serif",
     "playfair display": "'Playfair Display', Georgia, serif",
     "cormorant garamond": "'Cormorant Garamond', Georgia, serif",
     "instrument serif": "'Instrument Serif', Georgia, serif",
     "fraunces": "'Fraunces', Georgia, serif",
     "libre baskerville": "'Libre Baskerville', Georgia, serif",
+    "bodoni moda": "'Bodoni Moda', Georgia, serif",
     "jetbrains mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
     "ibm plex mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
     "space mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
     "fira code": "'Fira Code', ui-monospace, SFMono-Regular, monospace",
     "martian mono": "'Martian Mono', ui-monospace, SFMono-Regular, monospace",
+    "cutive mono": "'Cutive Mono', ui-monospace, SFMono-Regular, monospace",
     "sfmono-regular": "ui-monospace, SFMono-Regular, Menlo, monospace",
 }
 
+# Distinct, loadable Google Fonts pairings across all 12 verticals
 VERTICAL_DEFAULT_FONTS: Dict[str, Dict[str, str]] = {
     "design-studio": {
         "display": "'Bricolage Grotesque', system-ui, sans-serif",
@@ -208,12 +297,12 @@ VERTICAL_DEFAULT_FONTS: Dict[str, Dict[str, str]] = {
     },
     "ecommerce": {
         "display": "'Instrument Serif', Georgia, serif",
-        "body": "'DM Sans', system-ui, -apple-system, sans-serif",
+        "body": "'Plus Jakarta Sans', system-ui, -apple-system, sans-serif",
         "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
     },
     "fashion": {
         "display": "'Cormorant Garamond', Georgia, serif",
-        "body": "'Plus Jakarta Sans', system-ui, -apple-system, sans-serif",
+        "body": "'DM Sans', system-ui, -apple-system, sans-serif",
         "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
     },
     "photography": {
@@ -225,6 +314,26 @@ VERTICAL_DEFAULT_FONTS: Dict[str, Dict[str, str]] = {
         "display": "'Newsreader', Georgia, 'Times New Roman', serif",
         "body": "'Work Sans', system-ui, -apple-system, sans-serif",
         "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "portfolio": {
+        "display": "'Space Grotesk', system-ui, -apple-system, sans-serif",
+        "body": "'Figtree', system-ui, -apple-system, sans-serif",
+        "mono": "'Martian Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "editorial": {
+        "display": "'Libre Baskerville', Georgia, serif",
+        "body": "'Inter', system-ui, -apple-system, sans-serif",
+        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "food-hospitality": {
+        "display": "'Playfair Display', Georgia, serif",
+        "body": "'DM Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
+    },
+    "culture-art": {
+        "display": "'Syne', system-ui, sans-serif",
+        "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+        "mono": "'Space Mono', ui-monospace, SFMono-Regular, monospace",
     },
 }
 
@@ -245,14 +354,97 @@ PROPRIETARY_FONT_MAP: Dict[str, str] = {
     "aeonik": "space grotesk",
     "editorial new": "instrument serif",
     "pp editorial new": "instrument serif",
+    "ivypresto-headline": "instrument serif",
+    "neue-haas-unica": "instrument sans",
+    "helveticanowdisplay": "archivo",
 }
 
 HOVER_ROLE_LABELS: Dict[str, str] = {
     "primary_cta": "Primary Button",
     "card": "Showcase Card",
+    "first_card": "Showcase Card",
     "showcase_card": "Showcase Card",
     "nav_link": "Navigation Link",
     "cta": "Primary Action",
+}
+
+# Domain-coherent materiality accents used when scraped accents are noisy/error/clashing
+DOMAIN_MATERIAL_ACCENTS: Dict[str, Dict[str, str]] = {
+    "ecommerce": {"light": "#9e472d", "dark": "#e08b63"},       # Fired terracotta / warm copper
+    "fashion": {"light": "#6b3e2e", "dark": "#d4a373"},         # Espresso saddle / raw brass
+    "architecture": {"light": "#8b5e3c", "dark": "#c9a66b"},    # Burnt umber / anodized brass
+    "design-studio": {"light": "#c93b20", "dark": "#ff6b4a"},   # Editorial vermilion
+    "agency": {"light": "#1e40af", "dark": "#60a5fa"},          # Swiss studio cobalt
+    "ai-tech": {"light": "#0f5132", "dark": "#ff5c00"},         # Precision emerald / phosphor orange
+    "saas": {"light": "#1d4ed8", "dark": "#38bdf8"},            # Crisp product cobalt / telemetry cyan
+    "photography": {"light": "#7c2d12", "dark": "#e5a93c"},     # Darkroom amber / warm ochre
+    "editorial": {"light": "#881337", "dark": "#f472b6"},       # Oxblood print ink / editorial rose
+    "food-hospitality": {"light": "#2f5a47", "dark": "#86efac"}, # Botanical olive / sage
+    "culture-art": {"light": "#9a3412", "dark": "#fb923c"},     # Gallery rust / exhibition amber
+    "portfolio": {"light": "#1f5c4a", "dark": "#34d399"},       # Deep forest / phosphor mint
+}
+
+# Structured high-craft playbook recipes distilled from Fleet wiki/playbooks/*.md (zero brand names!)
+PLAYBOOK_PATTERN_RECIPES: Dict[str, Dict[str, List[str]]] = {
+    "agency-and-ecommerce-patterns.md": {
+        "design-studio": [
+            "Enforce asymmetric multi-column framing with strict aspect-ratio-locked case-study frames (`2 / 1` widescreen reel or `4 / 3` plates) and tactile surface warmth instead of flat pure white `#ffffff`.",
+            "Support deep project inspection via a `55vw` slide-over detail drawer or clean dedicated route so visitors inspect outcomes without losing index context.",
+            "Prevent repeat-visit intro fatigue by recording a `sessionStorage` flag so intro choreography plays once per session.",
+        ],
+        "agency": [
+            "Pair fluid viewport-clamped gutters (`clamp(16px, 3vw, 44px)`) with a floating pill dock or hairline fixed header respecting mobile `env(safe-area-inset-*)` offsets.",
+            "Balance kinetic showcase pacing with crisp capability tables, 1px hairline dividers, and instant low-friction inquiry triggers.",
+        ],
+        "ecommerce": [
+            "Enforce strict portrait product framing (`aspect-ratio: 3 / 4` with `object-fit: cover`) across every catalog card so grid rhythm never shifts regardless of imagery.",
+            "Use a tactile warm paper/bone substrate instead of sterile `#ffffff`, paired with synchronized filter chips, variant selectors, and a native `<dialog>` or animated slide-over bag drawer with body scroll locking.",
+        ],
+        "fashion": [
+            "Lock all lookbook & garment frames to strict `3 / 4` vertical ratios with hover secondary-angle crossfades and zero layout shift.",
+            "Implement safe-area-aware slide-over size/bag drawers with cross-tab cart persistence (`localStorage` sync).",
+        ],
+        "portfolio": [
+            "Use either a floating bottom pill navigation dock or hairline top bar paired with an asymmetric selected-work index and interactive hover preview frame.",
+        ],
+    },
+    "architectural-and-spatial-patterns.md": {
+        "architecture": [
+            "Treat the viewport as a tectonic drawing board: strict `0px` orthogonal corners, fractional-opacity `1px` hairlines, modular 12-column grid math (`--grid-col-width`), and generous vertical section pauses.",
+            "Provide a Dual-Mode Project Archive switcher (`[Elevation Grid]` ↔ `[Tabular Spec Index]`) with strict lifecycle status taxonomy (`Delivered`, `In Construction`, `Competition`, `R&D`) and monospace coordinates/area (`m²`).",
+            "Use a transparent fixed optical header (`mix-blend-mode: difference`) over full-bleed elevation imagery so navigation inverts cleanly across light/dark plates.",
+        ],
+        "photography": [
+            "Prioritize edge-to-edge optical plates under a transparent `mix-blend-mode: difference` floating header with minimal monospace plate counters (`01 / 08`), medium tags, and zero heavy UI chrome.",
+            "Combine asymmetric contact-sheet grids with a chronological tabular archive featuring instant hover frame previews.",
+        ],
+        "editorial": [
+            "Use stepped container widths (narrow `62ch` reading column inside a wide editorial grid) with hairline register dividers and subtle horizontal scroll-progress rules.",
+        ],
+        "food-hospitality": [
+            "Anchor the page in warm physical materiality (linen/plaster substrates, tactile serif headers, generous negative space) with frictionless booking/reservation drawers.",
+        ],
+        "culture-art": [
+            "Combine full-bleed exhibition posters with structured chronological schedules, sharp typographic hierarchy, and clean dual-view archive filtering.",
+        ],
+    },
+    "tech-and-experimental-patterns.md": {
+        "ai-tech": [
+            "Enforce multi-plane spatial cockpit layering: `z-0` interactive WebGL/Canvas stage, `z-10 pointer-events-none` dense monospace telemetry HUD with corner registration reticles, and `z-20 pointer-events-auto` tactile control nodes so DOM wrappers never block canvas interaction.",
+            "Use deep carbon/obsidian substrates punctuated by restrained high-voltage phosphor accents (`< 5%` surface area) and tight hardware radii (`2px–4px`, rejecting bubbly `16px` SaaS cards).",
+            "Decouple 3D/shader assets behind progressive lazy loading with a crisp deterministic 2D/SVG fallback when WebGL or reduced motion is active.",
+        ],
+        "saas": [
+            "Replace generic feature-card grids with a hairline-bordered system architecture workbench, live stateful interactive tabs, and `font-variant-numeric: tabular-nums` latency/metric readouts.",
+            "Keep interactive controls razor-crisp with keyboard-accessible tab/filter indicators and zero unmotivated glassmorphism blobs.",
+        ],
+    },
+    "motion-and-hero-choreography.md": {
+        "default": [
+            "Choreograph the Hero entrance across a disciplined `0ms → 1200ms` timeline (substrate/hairlines → header/eyebrow → masked line-stagger `H1` → focal media/stage → CTA/telemetry → ambient-to-scroll handoff) with zero LCP-blocking preloaders.",
+            "Calibrate spring physics to aesthetic tone (`stiffness`/`damping`/`mass` without cartoon bounce), animate strictly compositor-only properties (`transform`, `opacity`, `clip-path`), gate magnetic/pointer physics on `(hover: hover) and (pointer: fine)`, and wrap the application in `<MotionConfig reducedMotion=\"user\">`.",
+        ],
+    },
 }
 
 
@@ -278,10 +470,14 @@ _NEGATION_RE = re.compile(
 class BriefIntent:
     raw_brief: str
     polarity: Optional[str] = None          # "light" | "dark" | None
-    motion_level: str = "medium"            # "high" | "medium" | "minimal"
+    motion_level: str = "medium"            # Backward-compat: "high" | "medium" | "minimal"
+    motion_tier: str = "expressive"         # "none" | "refined" | "expressive" | "cinematic"
+    motion_engine: str = "framer-motion"    # "framer-motion" | "framer-lenis" | "r3f-framer" | "gsap-lenis" | "css-scroll" | "css-minimal"
     wants_webgl: bool = False
     verticals: List[str] = field(default_factory=list)
-    hero_style: str = "editorial-hero"
+    hero_style: str = "editorial-architectural-hero"
+    hero_archetype: str = "kinetic-editorial-stage"
+    layout_archetype: str = "asymmetric-kinetic-studio"
     stack: Optional[str] = None             # None = stack-agnostic
     app_concept: str = ""
     mood_keywords: List[str] = field(default_factory=list)
@@ -334,10 +530,28 @@ def _is_neon_purple_or_garish_yellow(hex_color: str) -> bool:
     chroma = max(r, g, b) - min(r, g, b)
     if chroma < 70:
         return False
-    # Neon purple/violet (high R & B, low G) or garish saturated yellow (high R & G, low B)
     is_purple = (b >= 140 and r >= 100 and g <= 100)
     is_yellow = (r >= 210 and g >= 180 and b <= 80)
     return is_purple or is_yellow
+
+
+def _is_electric_blue(hex_color: str) -> bool:
+    r, g, b = _hex_to_rgb(hex_color)
+    return b >= 150 and (b - r) >= 75
+
+
+def _is_neon_pink_or_candy_red(hex_color: str) -> bool:
+    r, g, b = _hex_to_rgb(hex_color)
+    return r >= 220 and g <= 65 and (b <= 95 or b >= 120)
+
+
+def _is_noisy_raw_accent(hex_color: str, accent_source: str = "") -> bool:
+    hx = (hex_color or "").strip().lower()
+    if hx in NOISY_RAW_ACCENTS:
+        return True
+    if accent_source and NOISY_ACCENT_SOURCE_RE.search(accent_source):
+        return True
+    return False
 
 
 def hex_luma(hex_color: str) -> float:
@@ -368,7 +582,7 @@ def _ensure_min_contrast(
     target_ink: str,
     min_ratio: float,
 ) -> str:
-    """S1/S2/H2/N2: Mix fg_hex toward target_ink until it meets min_ratio against all backgrounds."""
+    """Mix fg_hex toward target_ink until it meets min_ratio against all backgrounds."""
     cur = fg_hex.lower()
     if all(wcag_contrast(cur, bg) >= min_ratio for bg in backgrounds):
         return cur
@@ -389,12 +603,12 @@ def _harmonize_palette(
     avoid_garish_accent: bool = False,
 ) -> Dict[str, str]:
     """
-    S1/S2/S7/H2/N2/F8: Harmonize palette tokens with strict WCAG 2.1 contrast guarantees:
-    - ink_hex >= 4.5:1 against bg & surface
+    Harmonize palette tokens with strict WCAG 2.1 contrast guarantees:
+    - ink_hex >= 4.5:1 against bg & surface (targeting >= 7.0:1)
     - muted_hex >= 4.5:1 against bg & surface (low-chroma neutral)
-    - accent_hex >= 3.0:1 against bg & surface (and avoids neon purple/garish yellow when requested)
+    - accent_hex >= 3.0:1 against bg & surface (filtering neon-purple/garish-yellow when requested)
     - focus_ring >= 3.0:1 against bg & surface
-    - surface_hex & border_hex are low-chroma neutrals coherent with bg_hex
+    - surface_hex & border_hex are low-chroma neutrals coherent with bg_hex with visible separation
     """
     bg = bg_hex.lower()
     is_light = hex_luma(bg) >= 110.0
@@ -404,7 +618,6 @@ def _harmonize_palette(
     if wcag_contrast(ink, bg) < 4.5:
         ink = fallback_ink
 
-    # Surface: low-chroma subtle lift from bg with minimum separation (R2-3 / H3)
     bg_luma = hex_luma(bg)
     surf = surface_hex.lower()
     if (
@@ -412,11 +625,13 @@ def _harmonize_palette(
         or abs(hex_luma(surf) - bg_luma) > 48
         or abs(hex_luma(surf) - bg_luma) < 10
         or surf == accent_hex.lower()
+        or surf == ink
     ):
         surf = _mix_hex(bg, ink, 0.05 if is_light else 0.08)
+        if abs(hex_luma(surf) - bg_luma) < 10:
+            surf = _mix_hex(bg, ink, 0.08 if is_light else 0.11)
     ink = _ensure_min_contrast(ink, [bg, surf], fallback_ink, 4.5)
 
-    # Border: low-chroma hairline distinct from bg & accent with visible separation (R2-3 / H3)
     bord = border_hex.lower()
     if (
         _hex_chroma(bord) > 28
@@ -428,13 +643,15 @@ def _harmonize_palette(
     ):
         bord = _mix_hex(bg, ink, 0.16 if is_light else 0.22)
 
-    # Muted: low-chroma secondary ink meeting WCAG AA >= 4.5:1 on both bg and surface
     muted = muted_hex.lower()
-    if _hex_chroma(muted) > 40 or not all(wcag_contrast(muted, b) >= 4.5 for b in (bg, surf)):
+    if (
+        _hex_chroma(muted) > 40
+        or abs(hex_luma(muted) - hex_luma(ink)) < 32
+        or not all(wcag_contrast(muted, b) >= 4.5 for b in (bg, surf))
+    ):
         base_muted = _mix_hex(bg, ink, 0.58)
         muted = _ensure_min_contrast(base_muted, [bg, surf], ink, 4.5)
 
-    # Accent: avoid neon-purple/garish-yellow contradiction when inappropriate; ensure >= 3.0:1
     acc = accent_hex.lower()
     if avoid_garish_accent and _is_neon_purple_or_garish_yellow(acc):
         acc = "#2d5a4c" if is_light else "#38bdf8"
@@ -452,8 +669,121 @@ def _harmonize_palette(
     }
 
 
+def _select_creative_palette(
+    refs: List[Dict[str, Any]],
+    intent: BriefIntent,
+) -> Tuple[Dict[str, str], str]:
+    """
+    4-Slot Creative Palette Synthesizer:
+    - Anchors polarity in primary ref, enriches sterile pure-white/pitch-black substrates
+      with physical materiality when aligned with brief & playbooks
+    - Scans refs[0..3] for a non-error, domain-coherent accent (rejecting #ff0000/#0000ee/
+      #0d6efd/#008300/error-selector leaks and electric blue on organic craft domains)
+    - Falls back to curated domain-materiality accent when all scraped accents are noisy
+    - Enforces strict WCAG 2.1 contrast invariants across all tokens
+    Returns (harmonized_palette_dict, palette_provenance_note).
+    """
+    primary = refs[0]
+    low_brief = intent.raw_brief.lower()
+    primary_v = intent.verticals[0] if intent.verticals else "design-studio"
+    is_light = primary["polarity"] == "light"
+    avoid_garish = not any(k in low_brief for k in ("purple", "cyberpunk", "neon", "yellow"))
+    user_wants_raw_primary = bool(re.search(r"\b(?:pure\s+red|primary\s+red|bright\s+red|electric\s+blue|cobalt\s+blue)\b", low_brief))
+    user_wants_pure_white = bool(re.search(r"\b(?:pure\s+white|stark\s+white|#ffffff)\b", low_brief))
+    user_wants_pitch_black = bool(re.search(r"\b(?:pitch[\s-]?black|#000000)\b", low_brief))
+
+    bg_hex = (primary.get("bg_hex") or ("#f6f4f0" if is_light else "#08090d")).lower()
+    surface_hex = (primary.get("surface_hex") or ("#ffffff" if is_light else "#14161d")).lower()
+    ink_hex = (primary.get("ink_hex") or ("#141413" if is_light else "#f4f4f6")).lower()
+    muted_hex = (primary.get("muted_hex") or ("#5c5b58" if is_light else "#9a9da8")).lower()
+    border_hex = (primary.get("border_hex") or ("#d6d2c9" if is_light else "#2d303a")).lower()
+
+    # Warm materiality lift for sterile #ffffff on editorial/craft/architectural/studio briefs
+    warm_craft_cue = bool(
+        re.search(r"\b(?:ceramics|stoneware|pottery|handmade|linen|atelier|craft|luxury|editorial|washi|sandstone|architect|architecture|hospitality|wine|coffee|furniture)\b", low_brief)
+        or primary_v in ("ecommerce", "fashion", "architecture", "editorial", "food-hospitality", "photography")
+    )
+    if is_light and bg_hex in ("#ffffff", "#fff") and not user_wants_pure_white:
+        if re.search(r"\b(?:ceramics|stoneware|pottery|linen|handmade|atelier|luxury)\b", low_brief) or primary_v in ("ecommerce", "fashion", "food-hospitality"):
+            bg_hex = "#f6f3ee"     # Warm bone linen paper
+            surface_hex = "#ffffff"
+            ink_hex = "#171614"    # Sumi drafting ink
+            border_hex = "#d6cfc4"
+        elif primary_v == "architecture" or "swiss" in low_brief or "austere" in low_brief:
+            bg_hex = "#f7f6f2"     # Warm washi plaster
+            surface_hex = "#edeae2"
+            ink_hex = "#171814"
+            border_hex = "#cac6bc"
+        elif warm_craft_cue or primary_v in ("design-studio", "agency", "portfolio"):
+            bg_hex = "#f5f4f0"     # Gallery off-white
+            surface_hex = "#ffffff"
+            ink_hex = "#161615"
+            border_hex = "#d5d3cc"
+
+    # Obsidian atmospheric lift for flat #000000 on dark tech/studio unless pitch-black requested
+    if not is_light and bg_hex in ("#000000", "#000") and not user_wants_pitch_black:
+        if primary_v in ("ai-tech", "saas") or "obsidian" in low_brief:
+            bg_hex = "#06080d"     # Deep obsidian carbon
+            surface_hex = "#12151f"
+            border_hex = "#2d3343"
+        else:
+            bg_hex = "#0b0b0e"
+            surface_hex = "#16171d"
+            border_hex = "#32343e"
+
+    # Organic/warm-craft briefs should not inherit jarring electric SaaS blue
+    organic_craft_brief = bool(
+        re.search(r"\b(?:ceramics|stoneware|pottery|handmade|clay|linen|wood|organic|botanical|craft|bakery|coffee|wine|architect|architecture|luxury)\b", low_brief)
+        or primary_v in ("ecommerce", "fashion", "food-hospitality", "architecture")
+    )
+
+    chosen_accent: Optional[str] = None
+    accent_note = "harmonized from retrieved catalog references"
+    for idx, ref in enumerate(refs):
+        cand = (ref.get("accent_hex") or "").strip().lower()
+        cand_src = ref.get("accent_source") or ""
+        if not cand or not re.fullmatch(r"#[0-9a-f]{6}", cand):
+            continue
+        if not user_wants_raw_primary and _is_noisy_raw_accent(cand, cand_src):
+            continue
+        if avoid_garish and _is_neon_purple_or_garish_yellow(cand):
+            continue
+        if organic_craft_brief and (_is_electric_blue(cand) or _is_neon_pink_or_candy_red(cand)):
+            continue
+        if _hex_chroma(cand) < 28:
+            continue
+        chosen_accent = cand
+        accent_note = f"synthesized from reference slot #{idx + 1} (WCAG-verified)"
+        break
+
+    if not chosen_accent:
+        dom_map = DOMAIN_MATERIAL_ACCENTS.get(primary_v, DOMAIN_MATERIAL_ACCENTS["design-studio"])
+        chosen_accent = dom_map["light" if is_light else "dark"]
+        # Sub-domain materiality refinement
+        if is_light and re.search(r"\b(?:ceramics|stoneware|pottery|clay|terracotta)\b", low_brief):
+            chosen_accent = "#9e472d"  # Kiln terracotta
+        elif is_light and re.search(r"\b(?:botanical|tea|matcha|wellness|organic|forest)\b", low_brief):
+            chosen_accent = "#2f5a47"  # Moss green
+        elif not is_light and re.search(r"\b(?:robotics|aerospace|defense|hardware|autonomous)\b", low_brief):
+            chosen_accent = "#ff5c00"  # Safety phosphor orange
+        elif not is_light and re.search(r"\b(?:quantum|neural|cloud|developer|fintech|analytics)\b", low_brief):
+            chosen_accent = "#38bdf8"  # Telemetry cyan
+        accent_note = "domain-materiality synthesized (replacing scraped error/default hex)"
+
+    pal = _harmonize_palette(
+        bg_hex=bg_hex,
+        ink_hex=ink_hex,
+        surface_hex=surface_hex,
+        muted_hex=muted_hex,
+        border_hex=border_hex,
+        accent_hex=chosen_accent,
+        avoid_garish_accent=avoid_garish,
+    )
+    return pal, accent_note
+
+
 def _sanitize_css_length(val: str, min_px: float = 16.0, max_px: float = 128.0, fallback: str = "24px") -> str:
-    """R2-5: Normalize all length tokens consistently to px (zero mixed rem/px)."""
+    """Normalize all length tokens consistently to px (zero mixed rem/px)."""
     v = (val or "").strip()
     if not v or "var(" in v or "e+" in v.lower() or "e-" in v.lower():
         return fallback
@@ -469,7 +799,7 @@ def _sanitize_css_length(val: str, min_px: float = 16.0, max_px: float = 128.0, 
 
 
 def _sanitize_container_max(val: str, fallback: str = "1320px") -> str:
-    """S9: Clamp container_max strictly to [960px..1440px] so it never exceeds the 1440px desktop spec."""
+    """Clamp container_max strictly to [960px..1440px] so it never exceeds 1440px desktop."""
     v = (val or "").strip()
     if not v or "var(" in v or "%" in v or v.lower() == "none":
         return fallback
@@ -486,7 +816,7 @@ def _sanitize_container_max(val: str, fallback: str = "1320px") -> str:
 
 def _sanitize_radii(raw_radii: List[str]) -> Tuple[List[str], bool]:
     """
-    H1/N3/S5: Parse numeric px/rem radii, exclude pill (>=999px) from sm/md,
+    Parse numeric px/rem radii, exclude pill (>=999px) from sm/md,
     sort ascending numerically by px so --radius-sm <= --radius-md, and return
     (clean_css_radii, has_pill).
     """
@@ -520,7 +850,6 @@ def _sanitize_radii(raw_radii: List[str]) -> Tuple[List[str], bool]:
         px0 = float(re.match(r"([0-9.]+)", ordered[0]).group(1))
         ordered.append(f"{min(24, int(round(px0)) + 8)}px")
     else:
-        # R3-6: Keep sm/md ratio coherent (avoid jarring 3px vs 20px jump)
         p0 = float(re.match(r"([0-9.]+)", ordered[0]).group(1))
         p1 = float(re.match(r"([0-9.]+)", ordered[1]).group(1))
         if p0 > 0 and (p1 / p0) > 4.0:
@@ -545,21 +874,27 @@ def _sanitize_font_stack(
     mood_keywords: Optional[List[str]] = None,
 ) -> str:
     """
-    R2-1/R2-2/H2/R3-1: Strict allowlist font stack sanitizer with vertical/mood-aware pairing:
+    Strict allowlist font stack sanitizer with vertical/mood-aware pairing:
     - Rejects emoji, symbol, dingbat, icon, and scraped junk fonts
     - Never quotes CSS generic keywords (ui-monospace, system-ui, serif, sans-serif, monospace)
     - Maps proprietary/unknown @font-face names to vertical-appropriate Google Fonts equivalents
-      (avoiding collapsing every brief to generic Space Grotesk + Inter + JetBrains Mono)
     """
-    v_defaults = VERTICAL_DEFAULT_FONTS.get(vertical) or {
-        "display": "'Bricolage Grotesque', system-ui, sans-serif",
-        "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
-        "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
-    }
+    v_defaults = dict(
+        VERTICAL_DEFAULT_FONTS.get(vertical)
+        or {
+            "display": "'Bricolage Grotesque', system-ui, sans-serif",
+            "body": "'Instrument Sans', system-ui, -apple-system, sans-serif",
+            "mono": "'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace",
+        }
+    )
     moods = set(mood_keywords or [])
-    if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion", "editorial", "architecture", "photography"):
-        v_defaults = dict(v_defaults)
-        v_defaults["display"] = KNOWN_FONT_FALLBACKS["instrument serif"]
+    if role == "display":
+        if (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion", "editorial", "architecture", "photography"):
+            v_defaults["display"] = KNOWN_FONT_FALLBACKS["instrument serif"]
+        elif "brutalist" in moods:
+            v_defaults["display"] = KNOWN_FONT_FALLBACKS["syne"]
+        elif "swiss" in moods or ("austere" in moods and vertical == "architecture"):
+            v_defaults["display"] = KNOWN_FONT_FALLBACKS["newsreader"]
 
     raw = (raw_font or "").strip()
     if not raw or "not declared" in raw.lower():
@@ -582,22 +917,37 @@ def _sanitize_font_stack(
         if low in PROPRIETARY_FONT_MAP:
             low = PROPRIETARY_FONT_MAP[low]
         if low in KNOWN_FONT_FALLBACKS:
-            # If brief explicitly asks for luxury/editorial serif on ecommerce/fashion and scraped font is plain sans, elevate display
-            if role == "display" and (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion") and "serif" not in KNOWN_FONT_FALLBACKS[low].replace("sans-serif", ""):
-                return v_defaults["display"]
-            return KNOWN_FONT_FALLBACKS[low]
+            cand_stack = KNOWN_FONT_FALLBACKS[low]
+            cand_is_serif = _is_serif_stack(cand_stack)
+            default_is_serif = _is_serif_stack(v_defaults["display"])
+            if role == "display":
+                if (moods & {"luxury", "editorial"}) and vertical in ("ecommerce", "fashion") and not cand_is_serif:
+                    return v_defaults["display"]
+                # Keep kinetic grotesk display for modern/motion design-studio & agency unless editorial/luxury requested
+                if vertical in ("design-studio", "agency", "ai-tech", "saas") and cand_is_serif and not (moods & {"luxury", "editorial", "classic"}):
+                    return v_defaults["display"]
+                # Preserve distinctive vertical serif voices (Fraunces for photography, Libre Baskerville for editorial, Newsreader for architecture)
+                if vertical in ("photography", "editorial", "architecture") and default_is_serif and low == "instrument serif" and "instrument serif" not in raw.lower():
+                    return v_defaults["display"]
+                # Prefer technical display stack (Archivo / Space Grotesk) over plain body sans for ai-tech hardware/robotics
+                if vertical == "ai-tech" and low in ("dm sans", "inter", "open sans", "work sans", "plus jakarta sans"):
+                    return v_defaults["display"]
+            if role == "mono" and low == "sfmono-regular":
+                return v_defaults["mono"]
+            return cand_stack
         if role == "mono" or "mono" in low or "code" in low:
             return v_defaults["mono"]
         if any(k in low for k in ("serif", "garamond", "baskerville", "georgia", "playfair", "caslon", "bodoni", "fraunces")):
-            return KNOWN_FONT_FALLBACKS["newsreader"]
+            return v_defaults["display"] if (role == "display" and _is_serif_stack(v_defaults["display"])) else KNOWN_FONT_FALLBACKS["newsreader"]
         return v_defaults.get(role, v_defaults["body"])
 
     return v_defaults.get(role, v_defaults["body"])
 
 
 def _classify_beziers(raw_beziers: List[str], allow_overshoot: bool = False) -> Tuple[str, str]:
-    """F10/R3-3: Classify cubic-bezier curves; reject ease-in for reveals and negative-y overshoot unless requested."""
-    ease_out: List[str] = []
+    """Classify cubic-bezier curves; reject ease-in for reveals, deprioritize generic (0,0,.2,1), and reject negative-y overshoot unless requested."""
+    expressive_ease_out: List[str] = []
+    generic_ease_out: List[str] = []
     ease_in_out: List[str] = []
     for b in raw_beziers:
         m = re.match(
@@ -612,12 +962,35 @@ def _classify_beziers(raw_beziers: List[str], allow_overshoot: bool = False) -> 
         if y1 <= 0.15 and x2 >= 0.85:
             continue
         if x1 <= 0.35 and x2 <= 0.45 and y2 >= 0.85:
-            ease_out.append(b.strip())
-        elif x1 >= 0.35 and x2 <= 0.75:
+            is_generic_default = (
+                (x1 == 0.0 and y1 == 0.0 and abs(x2 - 0.2) < 0.02)
+                or (abs(x1 - 0.25) < 0.01 and abs(y1 - 0.1) < 0.01 and abs(x2 - 0.25) < 0.01 and abs(y2 - 1.0) < 0.01)
+            )
+            if is_generic_default:
+                generic_ease_out.append(b.strip())
+            else:
+                expressive_ease_out.append(b.strip())
+        elif x1 >= 0.35 and x2 <= 0.75 and y2 >= 0.75:
             ease_in_out.append(b.strip())
-    reveal_b = ease_out[0] if ease_out else "cubic-bezier(0.22, 1, 0.36, 1)"
+    ease_out = expressive_ease_out or generic_ease_out
+    reveal_b = expressive_ease_out[0] if expressive_ease_out else "cubic-bezier(0.22, 1, 0.36, 1)"
     primary_b = ease_in_out[0] if ease_in_out else (ease_out[1] if len(ease_out) > 1 else "cubic-bezier(0.16, 1, 0.3, 1)")
     return primary_b, reveal_b
+
+
+def _parse_bezier_tuple(bezier_str: str) -> str:
+    """Convert `cubic-bezier(0.22, 1, 0.36, 1)` to Framer Motion tuple `[0.22, 1, 0.36, 1]`."""
+    m = re.match(
+        r"cubic-bezier\(\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*,\s*([0-9.-]+)\s*\)",
+        (bezier_str or "").strip(),
+    )
+    if not m:
+        return "[0.22, 1, 0.36, 1]"
+    nums = []
+    for i in range(1, 5):
+        v = float(m.group(i))
+        nums.append(str(int(v)) if v.is_integer() else f"{v:g}")
+    return f"[{', '.join(nums)}]"
 
 
 def _camel_to_kebab(prop: str) -> str:
@@ -632,13 +1005,23 @@ def _parse_px_size(spec_str: str) -> Optional[float]:
     return v * 16.0 if m.group(2).lower() == "rem" else v
 
 
-def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str, str, str]:
-    """F11/R2-5: Normalize measured H1/H2/Body with editorial display floors (ignoring <36px eyebrow H1s)."""
+def _is_serif_stack(font_stack: str) -> bool:
+    return "serif" in (font_stack or "").lower().replace("sans-serif", "")
+
+
+def _normalize_type_scales(
+    h1_raw: str,
+    h2_raw: str,
+    body_raw: str,
+    display_font: str = "",
+) -> Tuple[str, str, str]:
+    """Normalize measured H1/H2/Body with editorial display floors and font-appropriate weights."""
     raw_h1 = _parse_px_size(h1_raw) or 64.0
     raw_h2 = _parse_px_size(h2_raw) or 36.0
     body_px = _parse_px_size(body_raw) or 16.0
 
-    body_px = max(14.0, min(20.0, body_px))
+    # Normalize body font-size floor to >=16px when scraped body is tiny (<15px) and lock body weight to 400
+    body_px = 16.0 if body_px < 15.0 else max(15.0, min(19.0, body_px))
     h2_px = max(36.0, min(56.0, raw_h2 if raw_h2 >= 28.0 else 36.0))
     h1_px = max(56.0, h2_px + 18.0, min(112.0, raw_h1 if raw_h1 >= 36.0 else 68.0))
 
@@ -647,8 +1030,19 @@ def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str
         return int(mw.group(1)) if mw else default
 
     h1_w = _extract_weight(h1_raw, 500)
+    if display_font:
+        if _is_serif_stack(display_font):
+            h1_w = 400
+        elif h1_w < 400:
+            h1_w = 500
+        elif h1_w > 700:
+            h1_w = 700
     h2_w = min(h1_w, _extract_weight(h2_raw, 500))
-    body_w = _extract_weight(body_raw, 400)
+    if display_font and _is_serif_stack(display_font):
+        h2_w = 400
+    elif h2_w < 400:
+        h2_w = 500
+    body_w = 400
 
     h1_min = max(32, int(round(h1_px * 0.55)))
     h2_min = max(28, int(round(h2_px * 0.65)))
@@ -656,6 +1050,15 @@ def _normalize_type_scales(h1_raw: str, h2_raw: str, body_raw: str) -> Tuple[str
     h2_out = f"`clamp({h2_min}px, 3vw, {int(round(h2_px))}px)`, `line-height: 1.15`, `font-weight: {h2_w}`, `letter-spacing: -0.015em`"
     body_out = f"`{int(round(body_px))}px`, `line-height: 1.55`, `font-weight: {body_w}`, measure `56ch`–`68ch`"
     return h1_out, h2_out, body_out
+
+
+def _build_h3_scale(h2_raw: str, body_raw: str, display_font: str = "") -> str:
+    raw_h2 = _parse_px_size(h2_raw) or 36.0
+    body_px = _parse_px_size(body_raw) or 16.0
+    h3_max = max(22, min(30, int(round(max(raw_h2 * 0.62, body_px * 1.45)))))
+    h3_min = max(19, int(round(h3_max * 0.82)))
+    h3_w = 400 if _is_serif_stack(display_font) else 500
+    return f"`clamp({h3_min}px, 1.8vw, {h3_max}px)`, `line-height: 1.25`, `font-weight: {h3_w}`, `letter-spacing: -0.01em`"
 
 
 def _split_frontmatter(text: str) -> Tuple[str, str]:
@@ -666,7 +1069,7 @@ def _split_frontmatter(text: str) -> Tuple[str, str]:
 
 
 def _infer_verticals(text: str) -> List[str]:
-    """F2/H3/N1: Word-boundary regex matching on domain-specific vertical keywords."""
+    """Word-boundary regex matching on domain-specific vertical keywords."""
     cleaned = _NEGATION_RE.sub(" ", text or "")
     matched: List[Tuple[int, str]] = []
     for vert, pats in _VERTICAL_PATTERNS.items():
@@ -677,12 +1080,18 @@ def _infer_verticals(text: str) -> List[str]:
     return [v for _, v in matched[:4]]
 
 
-def _extract_palette_role(bp_text: str, role_label: str, default_hex: str) -> str:
+def _extract_palette_role(bp_text: str, role_label: str, default_hex: str) -> Tuple[str, str]:
     m = re.search(
+        rf"\|\s*\*\*{re.escape(role_label)}\*\*\s*\|\s*`(#[0-9a-fA-F]{{3,8}})`\s*\|\s*([^|\n]+)\|",
+        bp_text,
+    )
+    if m:
+        return m.group(1).lower(), m.group(2).strip()
+    m2 = re.search(
         rf"\|\s*\*\*{re.escape(role_label)}\*\*\s*\|\s*`(#[0-9a-fA-F]{{3,8}})`",
         bp_text,
     )
-    return m.group(1).lower() if m else default_hex
+    return (m2.group(1).lower(), "") if m2 else (default_hex, "")
 
 
 def extract_target_profile(
@@ -691,7 +1100,7 @@ def extract_target_profile(
     raw_dir: Path = DEFAULT_RAW_DIR,
 ) -> Optional[Dict[str, Any]]:
     """
-    Extract a structured design & behavioral profile from a single live
+    Extract a structured design, behavioral & quality profile from a single live
     `behavioral_journey_v2` target. Returns None for blocked/incomplete targets.
     """
     tdir = wiki_targets_dir / slug
@@ -718,6 +1127,14 @@ def extract_target_profile(
         except (OSError, ValueError):
             behavior = {}
 
+    comp_path = raw_dir / slug / "computed_styles.json"
+    computed: Dict[str, Any] = {}
+    if comp_path.exists():
+        try:
+            computed = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            computed = {}
+
     arch_m = re.search(r'^archetype:\s*"([^"]+)"', fm, re.M)
     archetype = arch_m.group(1) if arch_m else "Source-Grounded Design System"
     tier_m = re.search(r"^capture_tier:\s*(\S+)", fm, re.M)
@@ -732,18 +1149,18 @@ def extract_target_profile(
         url = url or bq_m.group(2).strip()
         summary = bq_m.group(3).strip()
 
-    bg_hex = _extract_palette_role(bp_txt, "Primary Canvas Substrate", "#ffffff")
-    ink_hex = _extract_palette_role(bp_txt, "Primary Typography Ink", "#111111")
-    surface_hex = _extract_palette_role(bp_txt, "Elevated Surface / Card Substrate", "#f5f5f5")
-    accent_hex = _extract_palette_role(bp_txt, "Interactive Accent / Highlight", "#111111")
-    muted_hex = _extract_palette_role(bp_txt, "Secondary / Muted Copy", "#666666")
-    border_hex = _extract_palette_role(bp_txt, "Structural Hairline Border", "#d4d4d8")
+    bg_hex, _ = _extract_palette_role(bp_txt, "Primary Canvas Substrate", "#ffffff")
+    ink_hex, _ = _extract_palette_role(bp_txt, "Primary Typography Ink", "#111111")
+    surface_hex, _ = _extract_palette_role(bp_txt, "Elevated Surface / Card Substrate", "#f5f5f5")
+    accent_hex, accent_source = _extract_palette_role(bp_txt, "Interactive Accent / Highlight", "#111111")
+    muted_hex, _ = _extract_palette_role(bp_txt, "Secondary / Muted Copy", "#666666")
+    border_hex, _ = _extract_palette_role(bp_txt, "Structural Hairline Border", "#d4d4d8")
     polarity = "dark" if hex_luma(bg_hex) < 110.0 else "light"
 
     disp_m = re.search(r"-\s*\*\*Display Typography\*\*:\s*`([^`]+)`", bp_txt)
     body_m = re.search(r"-\s*\*\*Primary Body Stack\*\*:\s*`([^`]+)`", bp_txt)
     mono_m = re.search(r"-\s*\*\*Technical / Metadata Stack\*\*:\s*`([^`]+)`", bp_txt)
-    # Store raw scraped font names so compose_master_prompt() applies vertical/mood-aware sanitization dynamically (R4-1)
+    # Keep raw scraped font names so compose_master_prompt() applies vertical/mood-aware sanitization dynamically (R4-1)
     display_font = disp_m.group(1).strip() if disp_m else ""
     body_font = body_m.group(1).strip() if body_m else ""
     mono_font = mono_m.group(1).strip() if mono_m else ""
@@ -764,12 +1181,22 @@ def extract_target_profile(
     radii, has_pill_radius = _sanitize_radii(re.findall(r"`([^`]+)`", rad_m.group(1)) if rad_m else [])
 
     beziers = list(dict.fromkeys(re.findall(r"cubic-bezier\([^)]+\)", bp_txt)))[:4] or ["cubic-bezier(0.22, 1, 0.36, 1)"]
-    # N1: Derive scroll_libs & has_webgl strictly from runtime behavior.json telemetry + capture_tier
+
+    # Derive WebGL strictly from runtime behavior.json + capture_tier (never false-positive "three" prose!)
+    # Fuse verified Framer Motion signals from Section 5 / computed_styles rootVars
     scroll_driver = behavior.get("scroll_driver") or "native"
-    scroll_libs = list(behavior.get("scroll_libs") or [])
+    scroll_libs = list(dict.fromkeys(behavior.get("scroll_libs") or []))
     has_webgl = capture_tier == "tier2_webgl" or any(
         "webgl" in l.lower() or "three" in l.lower() for l in scroll_libs
     )
+    has_framer_signal = (
+        any("framer" in l.lower() for l in scroll_libs)
+        or "Framer Motion Layout Physics" in bp_txt
+        or bool(re.search(r"--framer-|data-framer-", bp_txt))
+        or any("framer" in k.lower() for k in (computed.get("rootVars") or {}).keys())
+    )
+    if has_framer_signal and not any("framer" in l.lower() for l in scroll_libs):
+        scroll_libs.append("Framer Motion")
 
     desk_kfs = behavior.get("desktop_keyframes") or []
     mob_kfs = behavior.get("mobile_keyframes") or []
@@ -778,6 +1205,7 @@ def extract_target_profile(
     eff_max_h = min(max_h, 14400 + 900)
     scroll_coverage = round(min(1.0, (max_y + 900) / max(1, eff_max_h)), 3) if max_h > 0 else 1.0
     is_shallow = bool(max_h > 2500 and scroll_coverage < 0.60 and len(desk_kfs) < 3)
+    scroll_stuck_y0 = bool(max_h > 2200 and max_y == 0)
 
     probes = behavior.get("ui_probes") or {}
     nav_p = probes.get("nav_probe") or {}
@@ -807,8 +1235,52 @@ def extract_target_profile(
         if sp.get("transition_type") in ("SPA", "MPA") and transition_type == "direct":
             transition_type = sp["transition_type"]
 
-    # H1/R2-1: Never assign "design-studio" or "portfolio" as fallback to unmatched sites
-    vertical_tags = _infer_verticals(f"{slug.replace('-', ' ')} {title} {summary}")
+    # Quality & pollution audit signals (incorporating #39/#41/#43/#44 findings)
+    vis_sample = str(computed.get("visibleTextSample") or "")
+    dm = computed.get("domMetrics") or {}
+    vis_text_len = int(dm.get("visibleTextLen") if isinstance(dm.get("visibleTextLen"), int) else (len(vis_sample) if vis_sample else 300))
+    has_fallback_nav = "Overview · Index · Archive" in bp_txt
+    has_fallback_heading = "Featured Work & Interactive Showcase" in bp_txt
+    has_preloader_text = bool(PRELOADER_TEXT_RE.search(f"{title} {summary} {vis_sample[:400]}"))
+    root_vars_keys = list((computed.get("rootVars") or {}).keys())
+    bs_or_cookie_vars = sum(
+        1 for k in root_vars_keys
+        if k.startswith(("--bs-", "--wp--", "--tac-", "--toastify-", "--ot-"))
+    )
+    cookie_polluted = bool(
+        (len(root_vars_keys) >= 6 and bs_or_cookie_vars / max(1, len(root_vars_keys)) >= 0.5)
+        or "CybotCookiebotDialog" in bp_txt
+        or "ot-sdk" in bp_txt
+    )
+    has_capture_quality_note = bool(re.search(r"^capture_quality_note:\s*\S+", fm, re.M))
+    is_low_signal = bool(
+        has_capture_quality_note
+        or (has_preloader_text and len(desk_kfs) <= 1)
+        or (vis_text_len < 60 and not has_webgl and len(desk_kfs) <= 1)
+    )
+    quality_penalty = 0.0
+    if is_low_signal:
+        quality_penalty += 0.50
+    elif len(desk_kfs) <= 1:
+        quality_penalty += 0.16
+    if scroll_stuck_y0:
+        quality_penalty += 0.18
+    if cookie_polluted:
+        quality_penalty += 0.18
+    if has_fallback_nav and has_fallback_heading:
+        quality_penalty += 0.14
+    elif has_fallback_nav:
+        quality_penalty += 0.06
+    if _is_noisy_raw_accent(accent_hex, accent_source):
+        quality_penalty += 0.05
+
+    # Richer vertical classification: inspect slug + title + summary + DOM/keyframe headings + subpages
+    kf_landmarks = " ".join(str(kf.get("activeLandmark") or "") for kf in desk_kfs[:6])
+    sp_paths_txt = " ".join(sp.get("path", "") for sp in subpage_paths[:4]).replace("/", " ").replace("-", " ")
+    h1_text_m = re.search(r"H1:\s*([^\n|]+)", bp_txt)
+    h1_text = h1_text_m.group(1).strip() if h1_text_m else ""
+    vertical_corpus = f"{slug.replace('-', ' ')} {title} {summary} {h1_text} {kf_landmarks} {sp_paths_txt}"
+    vertical_tags = _infer_verticals(vertical_corpus)
     if not vertical_tags:
         vertical_tags = ["general"]
 
@@ -834,6 +1306,7 @@ def extract_target_profile(
         "ink_hex": ink_hex,
         "surface_hex": surface_hex,
         "accent_hex": accent_hex,
+        "accent_source": accent_source,
         "muted_hex": muted_hex,
         "border_hex": border_hex,
         "display_font": display_font,
@@ -857,6 +1330,8 @@ def extract_target_profile(
         "mobile_keyframes_count": len(mob_kfs),
         "scroll_coverage": scroll_coverage,
         "is_shallow": is_shallow,
+        "is_low_signal": is_low_signal,
+        "quality_penalty": round(quality_penalty, 3),
         "nav_triggered": bool(nav_p.get("triggered")),
         "hover_diffs": hover_diffs,
         "interactive_triggered": bool(inter_p.get("triggered")),
@@ -953,18 +1428,85 @@ def index_behavioral_profiles(
 
     light_cnt = sum(1 for p in profiles if p["polarity"] == "light")
     dark_cnt = sum(1 for p in profiles if p["polarity"] == "dark")
+    low_sig_cnt = sum(1 for p in profiles if p.get("is_low_signal"))
+    general_cnt = sum(1 for p in profiles if p.get("vertical_tags") == ["general"])
     return {
         "indexed": len(profiles),
         "skipped_blocked": skipped,
         "light": light_cnt,
         "dark": dark_cnt,
+        "low_signal_flagged": low_sig_cnt,
+        "general_only": general_cnt,
     }
 
 
-def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefIntent:
-    """F2/F3/S3/S13: Word-boundary + negation-aware intent decomposition."""
+def _select_hero_and_layout_archetype(
+    verticals: List[str],
+    wants_webgl: bool,
+    motion_tier: str,
+    mood_keywords: List[str],
+    raw_brief: str,
+) -> Tuple[str, str]:
+    """Select a crisp, domain-tailored (hero_archetype, layout_archetype) pair from 6 hero × 8 layout archetypes."""
+    vset = set(verticals)
+    primary_v = verticals[0] if verticals else "design-studio"
+    moods = set(mood_keywords)
+    low = (raw_brief or "").lower()
+    digest = int(hashlib.sha256(low.encode("utf-8")).hexdigest()[:8], 16)
+
+    if wants_webgl:
+        return "webgl-spatial-cockpit", "spatial-webgl-cockpit"
+
+    if primary_v == "architecture" or ("architecture" in vset and any(k in low for k in ("elevation", "tabular", "swiss", "spatial", "tectonic", "architect"))):
+        hero = "dual-tone-split-hero" if "split" in low else "full-bleed-optical-frame"
+        return hero, "tectonic-architectural-grid"
+
+    if primary_v in ("ecommerce", "fashion") or re.search(r"\b(?:shop|store|storefront|ceramics|stoneware|boutique)\b", low):
+        return "atelier-product-spotlight", "luxury-atelier-commerce"
+
+    if primary_v == "ai-tech":
+        return "webgl-spatial-cockpit", "spatial-webgl-cockpit"
+
+    if primary_v == "saas" or re.search(r"\b(?:dashboard|workbench|devtools|api|saas|platform)\b", low):
+        return "interactive-telemetry-stage", "interactive-saas-workbench"
+
+    if primary_v in ("photography", "culture-art"):
+        return "full-bleed-optical-frame", "floating-dock-gallery"
+
+    if primary_v == "editorial" or ("editorial" in moods and primary_v not in ("design-studio", "agency")):
+        if motion_tier == "none":
+            return "dual-tone-split-hero", "dual-tone-atelier-split"
+        return "dual-tone-split-hero", "pinned-narrative-showcase"
+
+    # Design studio / agency / portfolio / hospitality: diversify cleanly by mood + brief cues
+    if motion_tier == "none":
+        return "dual-tone-split-hero", "dual-tone-atelier-split"
+    if "split" in low or "dual" in low or ("editorial" in moods and motion_tier == "refined"):
+        return "dual-tone-split-hero", "dual-tone-atelier-split"
+    if "dock" in low or "gallery" in low or primary_v == "portfolio":
+        return "kinetic-editorial-stage", "floating-dock-gallery"
+    if "story" in low or "manifesto" in low or "scroll" in low and "pinned" in low:
+        return "kinetic-editorial-stage", "pinned-narrative-showcase"
+
+    studio_options = [
+        ("kinetic-editorial-stage", "asymmetric-kinetic-studio"),
+        ("dual-tone-split-hero", "dual-tone-atelier-split"),
+        ("kinetic-editorial-stage", "pinned-narrative-showcase"),
+    ]
+    if motion_tier in ("expressive", "cinematic") and any(k in low for k in ("motion hero", "dynamic hero", "design studio", "brand")):
+        return "kinetic-editorial-stage", "asymmetric-kinetic-studio"
+    return studio_options[digest % len(studio_options)]
+
+
+def parse_user_brief(
+    brief: str,
+    stack_override: Optional[str] = None,
+    motion_engine_override: Optional[str] = None,
+) -> BriefIntent:
+    """Word-boundary + negation-aware intent decomposition with 4-tier motion & motion_engine selection."""
     single_line = re.sub(r"\s+", " ", (brief or "")).strip()
     cleaned = _NEGATION_RE.sub(" ", single_line)
+    low_line = single_line.lower()
 
     has_light = any(p.search(cleaned) for p in _LIGHT_PATTERNS)
     has_dark = any(p.search(cleaned) for p in _DARK_PATTERNS)
@@ -979,10 +1521,35 @@ def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefI
         polarity = "light" if light_hits >= dark_hits else "dark"
 
     wants_webgl = any(p.search(cleaned) for p in _WEBGL_PATTERNS)
-    explicit_minimal_motion = bool(re.search(r"\b(?:zero|no|subtle|minimal|calm|quiet)\s+motion\b", single_line, re.I))
-    min_motion = explicit_minimal_motion or any(p.search(cleaned) for p in _MINIMAL_MOTION_PATTERNS)
-    high_motion = (not explicit_minimal_motion) and (any(p.search(cleaned) for p in _HIGH_MOTION_PATTERNS) or wants_webgl)
-    motion_level = "minimal" if (explicit_minimal_motion or (min_motion and not high_motion)) else ("high" if high_motion else "medium")
+    explicit_zero_motion = bool(EXPLICIT_ZERO_MOTION_RE.search(single_line))
+    explicit_subtle_motion = bool(EXPLICIT_SUBTLE_MOTION_RE.search(single_line))
+    has_minimal_aesthetic = any(p.search(cleaned) for p in _MINIMAL_MOTION_PATTERNS)
+    high_motion = (
+        not explicit_zero_motion
+        and not explicit_subtle_motion
+        and (any(p.search(cleaned) for p in _HIGH_MOTION_PATTERNS) or wants_webgl)
+    )
+
+    if explicit_zero_motion:
+        motion_level = "minimal"
+        motion_tier = "none"
+    elif explicit_subtle_motion:
+        motion_level = "minimal"
+        motion_tier = "refined"
+    elif high_motion:
+        motion_level = "high"
+        if wants_webgl or any(k in low_line for k in ("cinematic", "lenis", "scroll choreography", "immersive", "3d", "webgl")):
+            motion_tier = "cinematic"
+        else:
+            motion_tier = "expressive"
+    elif has_minimal_aesthetic:
+        # Decouple minimalist visual aesthetic from dead zero-motion:
+        # keep motion_level="minimal" (zero parallax/scroll-jacking) while enabling refined damped micro-physics!
+        motion_level = "minimal"
+        motion_tier = "refined"
+    else:
+        motion_level = "medium"
+        motion_tier = "expressive"
 
     verticals = _infer_verticals(single_line)
     if not verticals:
@@ -1006,25 +1573,79 @@ def parse_user_brief(brief: str, stack_override: Optional[str] = None) -> BriefI
 
     mood_pool = (
         "cool", "modern", "minimal", "editorial", "luxury", "brutalist", "cinematic",
-        "playful", "avant-garde", "architectural", "bold", "tactile", "futuristic", "clean",
+        "playful", "avant-garde", "architectural", "bold", "tactile", "futuristic",
+        "clean", "austere", "swiss", "quiet", "warm", "technical",
     )
     mood_keywords = [m for m in mood_pool if re.search(rf"(?<!\w){re.escape(m)}(?!\w)", cleaned, re.I)]
+
+    # Select motion_engine
+    if motion_engine_override:
+        me = motion_engine_override.strip().lower()
+        if me not in VALID_MOTION_ENGINES:
+            raise ValueError(f"Unsupported motion_engine {motion_engine_override!r}. Choose from: {', '.join(VALID_MOTION_ENGINES)}")
+        motion_engine = me
+    elif motion_tier == "none":
+        motion_engine = "css-minimal"
+    elif re.search(r"\bgsap\b|\bscrolltrigger\b", low_line) and not re.search(r"\bframer\b|motion/react", low_line):
+        motion_engine = "gsap-lenis"
+    elif stack and any(k in stack.lower() for k in ("astro", "svelte", "vue", "nuxt", "html5")):
+        motion_engine = "gsap-lenis" if motion_tier in ("expressive", "cinematic") else "css-scroll"
+    elif wants_webgl:
+        motion_engine = "r3f-framer"
+    elif motion_tier == "cinematic" or re.search(r"\blenis\b", low_line):
+        motion_engine = "framer-lenis"
+    else:
+        motion_engine = "framer-motion"
+
+    hero_archetype, layout_archetype = _select_hero_and_layout_archetype(
+        verticals=verticals,
+        wants_webgl=wants_webgl,
+        motion_tier=motion_tier,
+        mood_keywords=mood_keywords,
+        raw_brief=single_line,
+    )
 
     return BriefIntent(
         raw_brief=single_line,
         polarity=polarity,
         motion_level=motion_level,
+        motion_tier=motion_tier,
+        motion_engine=motion_engine,
         wants_webgl=wants_webgl,
         verticals=verticals,
         hero_style=hero_style,
+        hero_archetype=hero_archetype,
+        layout_archetype=layout_archetype,
         stack=stack,
         app_concept=single_line,
         mood_keywords=mood_keywords,
     )
 
 
+NOVELTY_PLAYFUL_RE = re.compile(
+    r"\b(?:candy|ring\s*pop|sweets|gummy|lollipop|toys|cartoon|meme|comic|kids|arcade|soda|popcorn|ice\s*cream)\b",
+    re.I,
+)
+AGENCY_MARKETING_RE = re.compile(
+    r"\b(?:marketing\s+agency|shopify\s+agency|digital\s+agency|web\s+agency|creative\s+agency|brand\s+agency|full[- ]service\s+agency|e-?commerce\s+agency)\b",
+    re.I,
+)
+HARDWARE_ROBOTICS_RE = re.compile(
+    r"\b(?:robotics|autonomous|hardware|defense|aerospace|drone|actuator|lidar|sensor|industrial\s+systems|subterranean|seapower)\b",
+    re.I,
+)
+CRAFT_LUXURY_STORE_RE = re.compile(
+    r"\b(?:ceramics|stoneware|pottery|jewelry|jewellery|watches|watchmaker|knitwear|leather|atelier|handcrafted|handmade|linen|homeware|furniture|fragrance|eyewear|skincare|objects)\b",
+    re.I,
+)
+SAAS_ONBOARDING_RE = re.compile(
+    r"\b(?:onboarding|product\s+tour|in-app|pop-?up|banner|checklist|crm|helpdesk|marketing\s+automation|newsletter)\b",
+    re.I,
+)
+
+
 def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefIntent) -> Tuple[float, List[str]]:
-    """H3/N1/S7/F9: Hybrid re-ranking prioritizing primary vertical, polarity, motion alignment, and aesthetic coherence."""
+    """Hybrid re-ranking prioritizing vertical, domain fidelity, polarity, motion alignment, depth, and capture quality."""
     sim = max(0.0, 1.0 - float(distance))
     score = sim
     reasons: List[str] = [f"semantic={sim:.2f}"]
@@ -1040,46 +1661,81 @@ def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefInte
     p_verts = set(profile.get("vertical_tags") or [])
     primary_v = intent.verticals[0] if intent.verticals else ""
     if primary_v and primary_v in p_verts:
-        score += 0.30
-        reasons.append(f"primary-vertical={primary_v}(+0.30)")
+        score += 0.32
+        reasons.append(f"primary-vertical={primary_v}(+0.32)")
     extra_overlap = (set(intent.verticals[1:]) & p_verts) if len(intent.verticals) > 1 else set()
     if extra_overlap:
         score += 0.10
         reasons.append(f"secondary-vertical={','.join(sorted(extra_overlap))}(+0.10)")
 
-    # R3-2: Mood-keyword alignment bonus against target title & summary
+    hay = f"{profile.get('slug', '').replace('-', ' ')} {profile.get('title', '')} {profile.get('summary', '')}".lower()
+    low_brief = intent.raw_brief.lower()
+
+    # Penalize agency/marketing sites when brief is a product storefront or hardware/architecture company (not an agency)
+    brief_wants_agency = bool(set(intent.verticals) & {"agency", "design-studio"})
+    cand_is_agency = ("agency" in p_verts) or bool(AGENCY_MARKETING_RE.search(hay))
+    if not brief_wants_agency and primary_v in ("ecommerce", "fashion", "ai-tech", "saas", "architecture") and cand_is_agency:
+        score -= 0.38
+        reasons.append("agency-mismatch(-0.38)")
+
+    # Penalize novelty/candy/playful brands when brief asks for luxury/editorial/minimal/austere craft
+    if set(intent.mood_keywords) & {"minimal", "luxury", "editorial", "architectural", "austere", "quiet"}:
+        if NOVELTY_PLAYFUL_RE.search(hay):
+            score -= 0.45
+            reasons.append("tone-clash-novelty(-0.45)")
+        if _is_neon_purple_or_garish_yellow(profile.get("accent_hex", "")):
+            score -= 0.18
+            reasons.append("accent-clash(-0.18)")
+
+    # Precision sub-domain alignment: robotics/hardware vs SaaS onboarding; luxury craft storefronts
+    if HARDWARE_ROBOTICS_RE.search(low_brief):
+        if HARDWARE_ROBOTICS_RE.search(hay):
+            score += 0.22
+            reasons.append("hardware-domain(+0.22)")
+        elif SAAS_ONBOARDING_RE.search(hay):
+            score -= 0.22
+            reasons.append("saas-onboarding-mismatch(-0.22)")
+    if primary_v in ("ecommerce", "fashion") and CRAFT_LUXURY_STORE_RE.search(low_brief):
+        if CRAFT_LUXURY_STORE_RE.search(hay):
+            score += 0.16
+            reasons.append("craft-storefront(+0.16)")
+
     if intent.mood_keywords:
-        hay = f"{profile.get('title', '')} {profile.get('summary', '')}".lower()
         mood_hits = sum(1 for mk in intent.mood_keywords if re.search(rf"(?<!\w){re.escape(mk)}(?!\w)", hay))
         if mood_hits > 0:
             mb = min(0.14, 0.08 + 0.03 * (mood_hits - 1))
             score += mb
             reasons.append(f"mood({mood_hits},+{mb:.2f})")
 
-    # S7: Penalize garish/neon accents when brief asks for minimal/luxury/editorial
-    if set(intent.mood_keywords) & {"minimal", "luxury", "editorial", "architectural"}:
-        if _is_neon_purple_or_garish_yellow(profile.get("accent_hex", "")):
-            score -= 0.18
-            reasons.append("accent-clash(-0.18)")
-
     libs = profile.get("scroll_libs") or []
+    libs_low = " ".join(libs).lower()
     has_scroll_motion_libs = any(
-        any(k in lib.lower() for k in ("gsap", "lenis", "framer", "locomotive", "scrolltrigger", "swiper"))
-        for lib in libs
+        k in libs_low for k in ("gsap", "lenis", "framer", "locomotive", "scrolltrigger", "swiper")
     )
-    if intent.motion_level == "high":
+    has_framer = "framer" in libs_low
+    if intent.motion_tier in ("expressive", "cinematic"):
         if has_scroll_motion_libs:
-            score += 0.18
-            reasons.append("motion-libs(+0.18)")
+            score += 0.16
+            reasons.append("motion-libs(+0.16)")
+        if "framer" in intent.motion_engine and has_framer:
+            score += 0.07
+            reasons.append("framer-motion(+0.07)")
         if profile.get("hover_diffs"):
             score += 0.08
             reasons.append("hover-physics(+0.08)")
         if profile.get("nav_triggered") or profile.get("interactive_triggered"):
             score += 0.06
             reasons.append("interactive-states(+0.06)")
-    elif intent.motion_level == "minimal" and profile.get("has_webgl"):
+    elif intent.motion_tier == "none" and profile.get("has_webgl"):
         score -= 0.25
-        reasons.append("webgl-penalty-minimal(-0.25)")
+        reasons.append("webgl-penalty-none(-0.25)")
+    elif intent.motion_tier == "refined":
+        if profile.get("has_webgl") and not intent.wants_webgl:
+            score -= 0.18
+            reasons.append("webgl-penalty-refined(-0.18)")
+        if profile.get("hover_diffs"):
+            score += 0.06
+            reasons.append("refined-hover(+0.06)")
 
     if intent.wants_webgl and profile.get("has_webgl"):
         score += 0.28
@@ -1104,6 +1760,11 @@ def _score_candidate(profile: Dict[str, Any], distance: float, intent: BriefInte
         score += 0.07
         reasons.append("multi-page(+0.07)")
 
+    q_pen = float(profile.get("quality_penalty") or 0.0)
+    if q_pen > 0.0:
+        score -= q_pen
+        reasons.append(f"quality-penalty(-{q_pen:.2f})")
+
     return round(score, 4), reasons
 
 
@@ -1111,52 +1772,72 @@ def select_matching_playbooks(
     intent: BriefIntent,
     playbooks_dir: Path = DEFAULT_PLAYBOOKS_DIR,
 ) -> List[Dict[str, Any]]:
-    """Select relevant Fleet wiki playbooks and distill 2-3 concrete architectural principles (N5)."""
+    """Select relevant Fleet wiki playbooks (including Motion & Hero Choreography) and attach distilled recipes."""
     mapping = [
         ("agency-and-ecommerce-patterns.md", {"design-studio", "agency", "ecommerce", "fashion", "portfolio"}),
         ("architectural-and-spatial-patterns.md", {"architecture", "photography", "editorial", "food-hospitality", "culture-art"}),
         ("tech-and-experimental-patterns.md", {"saas", "ai-tech"}),
     ]
     meta_skip = ("when to apply", "overview", "introduction", "checklist", "summary", "references", "how to use")
-    primary_v = intent.verticals[0] if intent.verticals else ""
-    selected: List[Dict[str, Any]] = []
+    primary_v = intent.verticals[0] if intent.verticals else "design-studio"
     vset = set(intent.verticals)
-    for fname, tags in mapping:
+    selected: List[Dict[str, Any]] = []
+
+    def _load_pb(fname: str) -> Optional[Dict[str, Any]]:
         p = playbooks_dir / fname
         if not p.exists():
-            continue
-        if (vset & tags) or (intent.wants_webgl and "tech-and-experimental" in fname):
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            first_h = fname
-            principles: List[str] = []
-            for line in txt.splitlines():
-                if line.startswith("# ") and first_h == fname:
-                    first_h = line[2:].strip()
-                elif line.startswith("### ") and len(principles) < 2:
-                    cleaned_h = re.sub(r"^###\s*[\d.)\s]*", "", line).strip()
-                    low_h = cleaned_h.lower()
-                    if any(m in low_h for m in meta_skip):
-                        continue
-                    # R2-4: Never leak e-commerce headings into non-ecommerce briefs or agency headings into ecommerce
-                    if primary_v not in ("ecommerce", "fashion") and any(k in low_h for k in ("e-commerce", "ecommerce", "checkout", "cart")):
-                        continue
-                    if primary_v in ("ecommerce", "fashion") and "creative agency" in low_h:
-                        continue
-                    principles.append(cleaned_h)
-            selected.append({
-                "file": fname,
-                "rel_path": f"wiki/playbooks/{fname}",
-                "title": first_h,
-                "principles": principles,
-            })
-    if not selected and (playbooks_dir / "agency-and-ecommerce-patterns.md").exists():
-        selected.append({
-            "file": "agency-and-ecommerce-patterns.md",
-            "rel_path": "wiki/playbooks/agency-and-ecommerce-patterns.md",
-            "title": "Agency & E-Commerce Design Patterns",
-            "principles": ["Modular Grid & Asymmetric Framing", "Disciplined Typographic Scale"],
-        })
-    return selected[:2]
+            return None
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        first_h = fname
+        principles: List[str] = []
+        for line in txt.splitlines():
+            if line.startswith("# ") and first_h == fname:
+                first_h = line[2:].strip()
+            elif line.startswith("### ") and len(principles) < 3:
+                cleaned_h = re.sub(r"^###\s*[\d.)\s]*", "", line).strip()
+                low_h = cleaned_h.lower()
+                if any(m in low_h for m in meta_skip):
+                    continue
+                if primary_v not in ("ecommerce", "fashion") and any(k in low_h for k in ("e-commerce", "ecommerce", "checkout", "cart")):
+                    continue
+                if primary_v in ("ecommerce", "fashion") and "creative agency" in low_h:
+                    continue
+                principles.append(cleaned_h)
+        recipe_map = PLAYBOOK_PATTERN_RECIPES.get(fname, {})
+        recipes = recipe_map.get(primary_v) or next(
+            (recipe_map[v] for v in intent.verticals if v in recipe_map),
+            recipe_map.get("default") or [],
+        )
+        return {
+            "file": fname,
+            "rel_path": f"wiki/playbooks/{fname}",
+            "title": first_h,
+            "principles": principles,
+            "recipes": list(recipes[:3]),
+        }
+
+    # Match primary vertical's playbook FIRST, then secondary vertical playbooks
+    ordered_mapping = sorted(
+        mapping,
+        key=lambda item: (0 if primary_v in item[1] else 1),
+    )
+    for fname, tags in ordered_mapping:
+        if (primary_v in tags) or (intent.wants_webgl and "tech-and-experimental" in fname) or ((vset & tags) and len(selected) == 0):
+            pb = _load_pb(fname)
+            if pb:
+                selected.append(pb)
+
+    if intent.motion_tier != "none":
+        mpb = _load_pb("motion-and-hero-choreography.md")
+        if mpb:
+            selected.append(mpb)
+
+    if not selected:
+        fallback_pb = _load_pb("agency-and-ecommerce-patterns.md")
+        if fallback_pb:
+            selected.append(fallback_pb)
+
+    return selected[:3]
 
 
 def retrieve_references(
@@ -1165,7 +1846,7 @@ def retrieve_references(
     top_k: int = 4,
     db_path: Path = DEFAULT_COMPOSER_DB_PATH,
 ) -> List[Dict[str, Any]]:
-    """F4/N8: Retrieve and hybrid-rerank top-K live references with hard polarity filtering across full catalog."""
+    """Retrieve and hybrid-rerank top-K live references with hard polarity filter and low-signal gating."""
     if top_k < 1:
         raise ValueError("top_k must be >= 1")
     if intent is None:
@@ -1177,7 +1858,7 @@ def retrieve_references(
     query_text = (
         f"{intent.raw_brief}. Polarity: {intent.polarity or 'any'}. "
         f"Verticals: {', '.join(intent.verticals)}. "
-        f"Hero: {intent.hero_style}. Motion: {intent.motion_level}."
+        f"Hero: {intent.hero_archetype}. Motion: {intent.motion_tier} ({intent.motion_engine})."
     )
     qvec = pack_vector(list(list(model.embed([query_text]))[0]))
 
@@ -1195,13 +1876,20 @@ def retrieve_references(
             (qvec, k_fetch),
         ).fetchall()
 
-    scored: List[Tuple[float, List[str], Dict[str, Any]]] = []
+    clean_scored: List[Tuple[float, List[str], Dict[str, Any]]] = []
+    low_sig_scored: List[Tuple[float, List[str], Dict[str, Any]]] = []
     for prof_json, dist in rows:
         prof = json.loads(prof_json)
         if intent.polarity and prof.get("polarity") != intent.polarity:
             continue
         sc, reasons = _score_candidate(prof, float(dist), intent)
-        scored.append((sc, reasons, prof))
+        if prof.get("is_low_signal"):
+            low_sig_scored.append((sc, reasons, prof))
+        else:
+            clean_scored.append((sc, reasons, prof))
+
+    # Prefer clean high-signal targets; only fall back to low-signal targets if catalog lacks enough clean ones
+    scored = clean_scored if len(clean_scored) >= top_k else (clean_scored + low_sig_scored)
 
     if len(scored) < top_k:
         raise ValueError(
@@ -1209,6 +1897,13 @@ def retrieve_references(
         )
 
     scored.sort(key=lambda x: (-x[0], x[2]["slug"]))
+
+    # When user did not specify polarity, lock supporting refs to primary's polarity if enough same-polarity peers exist
+    if not intent.polarity and scored:
+        anchor_pol = scored[0][2].get("polarity")
+        same_pol = [item for item in scored if item[2].get("polarity") == anchor_pol]
+        if len(same_pol) >= top_k:
+            scored = same_pol
 
     chosen: List[Dict[str, Any]] = []
     seen_slugs = set()
@@ -1228,7 +1923,7 @@ def retrieve_references(
 
 
 def _brand_leak_tokens(refs: List[Dict[str, Any]], exclude_text: str = "") -> List[str]:
-    """F13/S10/N7: Collect reference brand/domain tokens while excluding words present in the user's own brief."""
+    """Collect reference brand/domain tokens while excluding words present in the user's own brief."""
     user_words = set(re.findall(r"[a-z0-9]+", (exclude_text or "").lower()))
     tokens: List[str] = []
     for r in refs:
@@ -1244,7 +1939,6 @@ def _brand_leak_tokens(refs: List[Dict[str, Any]], exclude_text: str = "") -> Li
         if primary_label and len(primary_label) >= 4 and primary_label not in COMMON_SLUG_WORDS and primary_label not in user_words:
             tokens.append(primary_label)
         if title and len(title) >= 5 and title.lower() not in COMMON_SLUG_WORDS and title.lower() not in user_words:
-            # Skip multi-word generic titles made entirely of common/user words
             twords = set(re.findall(r"[a-z0-9]+", title.lower()))
             if not twords.issubset(COMMON_SLUG_WORDS | user_words):
                 tokens.append(title)
@@ -1252,7 +1946,7 @@ def _brand_leak_tokens(refs: List[Dict[str, Any]], exclude_text: str = "") -> Li
 
 
 def _sanitize_brand_leaks(text: str, refs: List[Dict[str, Any]], user_brief: str = "") -> str:
-    """S10/H8/N7: Sanitize blueprint-derived text without ever mangling words from the user's own brief."""
+    """Sanitize blueprint-derived text without ever mangling words from the user's own brief."""
     out = text
     for tok in _brand_leak_tokens(refs, exclude_text=user_brief):
         out = re.sub(rf"(?<!\w){re.escape(tok)}(?!\w)", "", out, flags=re.I)
@@ -1263,31 +1957,86 @@ def _build_default_routes(intent: BriefIntent) -> List[Tuple[str, str]]:
     vset = set(intent.verticals)
     if vset & {"ecommerce", "fashion"}:
         return [
-            ("/", "Editorial Product Hero, Featured Collection & Materiality Story"),
-            ("/shop", "Filterable Product Listing (PLP) with Category Chips & Quick-View Hover"),
-            ("/shop/[slug]", "Product Detail Page (PDP) with Gallery, Specs & Sticky Purchase Bar"),
-            ("/about", "Craftsmanship Process, Sustainability Notes & Studio Contact"),
+            ("/", "Atelier Product Hero, Featured Edition Showcase & Materiality Story"),
+            ("/collection", "Filterable Catalog (`layoutId` material/category chips, strict `3:4` hover-swap cards)"),
+            ("/collection/[slug]", "Product Detail Page (PDP) with Plate Gallery, Craft Specs & Sticky Add-to-Bag Bar"),
+            ("/studio", "Materiality Process, Kiln/Atelier Craftsmanship & Direct Inquiry"),
         ]
-    if vset & {"saas", "ai-tech"}:
+    if "architecture" in vset:
         return [
-            ("/", "Interactive 3D / Kinetic Product Hero, System Architecture & Live Telemetry"),
-            ("/platform", "Hardware/Software Capabilities, Interactive Spec Tabs & Benchmarks"),
-            ("/deployments", "Case Studies, Technical Metrics & Integration Diagrams"),
-            ("/about", "Engineering Manifesto, Team & Enterprise Contact"),
+            ("/", "Tectonic Hero Elevation, Dual-Mode Project Archive & Spatial Monograph"),
+            ("/projects", "Dual `[Elevation Grid]` ↔ `[Tabular Spec Index]` with Lifecycle Filters (`Delivered` / `In Progress` / `R&D`)"),
+            ("/projects/[slug]", "Architectural Dossier with Programmatic Title Block, Section Cuts & Collaborators"),
+            ("/practice", "Studio Ethos, Research Lab, Coordinates & Commission Inquiries"),
+        ]
+    if vset & {"ai-tech"}:
+        return [
+            ("/", "Spatial WebGL/Canvas System Hero, Telemetry HUD & Subsystem Capabilities"),
+            ("/systems", "Interactive Hardware/Autonomy Spec Matrix, `layoutId` Tabs & Latency Benchmarks"),
+            ("/deployments", "Field Deployments, Operational Metrics & Architecture Diagrams"),
+            ("/company", "Engineering Manifesto, Leadership & Enterprise Briefing Request"),
+        ]
+    if "saas" in vset:
+        return [
+            ("/", "Interactive Product Workbench Hero, Architecture Bento & Live Telemetry"),
+            ("/product", "Modular Capabilities, Interactive API/Workflow Tabs & Performance Benchmarks"),
+            ("/customers", "Technical Case Studies with Tabular-Nums Outcomes & Integration Stack"),
+            ("/pricing", "Transparent Tier Matrix, Usage Calculator & Enterprise Access"),
         ]
     if "photography" in vset:
         return [
-            ("/", "Full-Bleed Visual Hero, Curated Index & Kinetic Scroll Strip"),
-            ("/archive", "Asymmetric Contact Sheet with Medium & Year Filters"),
-            ("/projects/[slug]", "Editorial Case Study with Full-Height Sequence & Credits"),
-            ("/about", "Biography, Exhibitions, Selected Clients & Representation"),
+            ("/", "Full-Bleed Optical Frame Hero, Curated Series & Floating Dock Index"),
+            ("/archive", "Asymmetric Contact Sheet + Chronological Plate Index with Hover Previews"),
+            ("/series/[slug]", "Full-Height Editorial Plate Sequence, Film/Lens Credits & Next-Series Rail"),
+            ("/about", "Biography, Exhibitions, Selected Press & Representation"),
         ]
     return [
-        ("/", "Choreographed Motion Hero, Selected Work Showcase & Studio Manifesto"),
-        ("/work", "Filterable Case Study Index with Hover Reveal & Asymmetric Grid"),
-        ("/work/[slug]", "Immersive Case Study Detail with Outcomes, Visuals & Next-Project Rail"),
-        ("/about", "Studio Ethos, Capabilities, Team & Direct Inquiry"),
+        ("/", "Choreographed Kinetic Hero, Asymmetric Selected Work & Studio Manifesto"),
+        ("/work", "Filterable Case Study Index (`layoutId` Discipline Pills) & `55vw` Quick-Inspect Drawer"),
+        ("/work/[slug]", "Immersive Case Study Detail with Outcomes, Aspect-Locked Reels & Next-Project Rail"),
+        ("/about", "Studio Ethos, Capabilities Ledger, Team & Direct Inquiry"),
     ]
+
+
+def _build_signature_centerpiece(intent: BriefIntent) -> Tuple[str, str]:
+    """Generate an original, brief-specific Signature Interactive Centerpiece + authentic domain data schema."""
+    primary_v = intent.verticals[0] if intent.verticals else "design-studio"
+    low = intent.raw_brief.lower()
+
+    if primary_v == "architecture" or intent.layout_archetype == "tectonic-architectural-grid":
+        return (
+            "**Dual-Mode Elevation Archive (`[Elevation Grid]` ↔ `[Tabular Spec Index]`)**: An interactive toggle morphing smoothly via shared `layoutId` / `<AnimatePresence mode=\"wait\">` between full-bleed elevation plates and a sortable monospace specification table (`Code`, `Project`, `Location`, `Typology`, `Area m²`, `Year`, `Lifecycle Status`), paired with a scroll-scrubbed section-elevation progress bar.",
+            "Include realistic architectural metadata per entry: Project Code (`ARC-2025-04`), City & Coordinates (`47.3769° N, 8.5417° E`), Floor Area (`420 m²`), Structural Materiality (`Board-formed concrete, Douglas fir`), and Lifecycle Status (`Delivered` / `In Construction` / `Competition` / `R&D`).",
+        )
+    if primary_v in ("ecommerce", "fashion") or intent.layout_archetype == "luxury-atelier-commerce":
+        if any(k in low for k in ("ceramics", "stoneware", "pottery", "clay")):
+            return (
+                "**Interactive Clay & Glaze Edition Explorer + Slide-Over Atelier Bag**: Visitors switch live glaze finishes (e.g., *Raw Ash*, *Iron Oxide*, *Bone Matte*) and form filters using shared-element `layoutId` pills, inspect `3:4` tactile vessel plates with calm optical hover zoom, and open a scroll-locked animated bag drawer (`<AnimatePresence>` / native `<dialog>`) with live edition quantity & subtotal updates.",
+                "Include authentic craft specifications per vessel: Edition Batch (`Batch 014 · 24 pcs`), Clay Body (`Speckled Stoneware`), Firing Temperature (`1,260°C Reduction`), Dimensions (`Ø 145mm × H 210mm`), Weight (`680g`), and Price.",
+            )
+        return (
+            "**Interactive Materiality Filter & Quick-Inspect Slide-Over Bag**: Synchronized `layoutId` category/material filter pills, strict `3:4` product cards with secondary-angle hover crossfades, variant selector, and an accessible slide-over bag drawer with live subtotal math and `Escape` close.",
+            "Include realistic product metadata: SKU/Edition code, material composition, dimensions/sizing, availability status, and transparent currency pricing.",
+        )
+    if intent.wants_webgl or primary_v == "ai-tech":
+        return (
+            "**Pointer-Reactive 3D Spatial Cockpit & Live Subsystem Telemetry Switcher**: Full-bleed `z-0` interactive WebGL/Canvas stage under a `pointer-events-none` HUD (`z-10`) with live subsystem selector controls (`[01] KINEMATICS`, `[02] PERCEPTION`, `[03] PAYLOAD`) that smoothly crossfade specs, tabular-nums latency/endurance telemetry, and camera/shader state (`<AnimatePresence mode=\"wait\">` + `layoutId` active rail).",
+            "Include authentic engineering telemetry: System ID (`SYS-04`), Autonomy Loop Latency (`4.2 ms`), Payload Capacity (`18.5 kg`), Operating Endurance (`14.0 hrs`), Sensor Suite (`Solid-State LiDAR + Thermal IR`), and Deployment Readiness status.",
+        )
+    if primary_v == "saas":
+        return (
+            "**Live Interactive Product Workbench Hero & Tabbed Architecture Inspector**: Right inside the hero stage, embed a clickable, stateful mini-workbench (live pipeline/metric toggles with `layoutId` tab pills, animated tabular-nums KPI updates, and keyboard navigation) — zero static marketing screenshots.",
+            "Include domain-authentic engineering metrics: P99 Latency (`11.4 ms`), Throughput (`48,200 req/s`), Region Mesh (`us-east · eu-central · ap-tokyo`), and real API payload snippets.",
+        )
+    if primary_v in ("photography", "culture-art"):
+        return (
+            "**Optical Contact-Sheet Switcher & Hover Plate Loupe**: Edge-to-edge full-bleed hero frame switcher with live monospace plate counter (`01 / 06`) and a chronological index where hovering any row previews the high-resolution plate inside a smooth spring-tracked frame.",
+            "Include authentic plate metadata: Plate Code (`PL-014`), Format/Medium (`35mm Kodak Tri-X` / `Medium Format Digital`), Location, Year, and Exhibition/Commission credit.",
+        )
+    return (
+        "**Interactive Reel/Work Index with Live Preview Stage & `55vw` Case-Study Drawer**: A kinetic discipline filter bar (`layoutId` active pill: *All*, *Identity*, *Motion*, *Digital*) paired with an asymmetric showcase where clicking any project opens an animated `55vw` slide-over inspection drawer (focus-trapped, `Escape` close) presenting outcomes, process frames, and next-project navigation without losing scroll position.",
+        "Include authentic studio project metadata: Year (`2025`), Client Sector, Deliverables (`Brand System · Motion Direction · Web`), Measurable Outcome (`+42% conversion` / `60fps WebGL launch`), and concise editorial rationale.",
+    )
 
 
 def _build_vertical_wireframe(
@@ -1298,117 +2047,229 @@ def _build_vertical_wireframe(
     container_max: str,
     grid_gap: str,
 ) -> str:
-    """F5/N4: Domain-matched Desktop (1440px) & Mobile (390px) ASCII wireframes with dynamic box width (zero truncation)."""
-    vset = set(intent.verticals)
-    if vset & {"ecommerce", "fashion"}:
+    """Build distinct Desktop (1440px) & Mobile (390px) ASCII schematics across 8 Spatial Layout Archetypes (zero truncation)."""
+    arch = intent.layout_archetype
+
+    if arch == "luxury-atelier-commerce":
         d_rows = [
-            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Shop · About · Bag"],
+            ["DESKTOP (1440px) — HAIRLINE HEADER (64px) | Atelier · Collection · Studio · Bag (0)"],
             [
-                f"[0%-18%]  EDITORIAL PRODUCT HERO (bg: {bg_hex}, ink: {ink_hex})",
-                "          Featured Piece + Headline + Single Primary Shop CTA",
+                f"[0%-18%]  ATELIER PRODUCT SPOTLIGHT HERO (90svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Cols 1-6: Editorial Serif H1 + Material Note + Primary Shop CTA",
+                "          Cols 7-12: Strict 3:4 Tactile Hero Frame + Edition Spec Tag",
             ],
             [
-                f"[18%-55%] PRODUCT LISTING GRID (max-w: {container_max}, gap: {grid_gap})",
-                "          +------------------------------+  +------------------------+",
-                "          | Product Card 01 (Price)      |  | Product Card 02 (Add)  |",
-                "          +------------------------------+  +------------------------+",
+                f"[18%-56%] FILTERABLE COLLECTION GRID (max-w: {container_max}, gap: {grid_gap})",
+                "          Filter Pills (layoutId) | All · Vessels · Tableware · Editions",
+                "          +--------------------+  +--------------------+  +--------------------+",
+                "          | 3:4 Plate 01       |  | 3:4 Plate 02       |  | 3:4 Plate 03       |",
+                "          | Hover Swap + Price |  | Hover Swap + Price |  | Hover Swap + Price |",
+                "          +--------------------+  +--------------------+  +--------------------+",
             ],
             [
-                "[55%-82%] PDP PREVIEW & CRAFT (Gallery | Sticky Specs + Buy Bar)",
-                "          Full-Height Detail Photos      | Dimensions, Craft & CTA",
+                "[56%-84%] MATERIALITY STORY & PDP PREVIEW (Sticky Process | Tactile Plates)",
+                "          Kiln / Craft Specs + Dimensions | Full-Height Detail & Quick-Add",
             ],
-            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+            [f"[84%-100%] STUDIO COLOPHON + STRUCTURAL FOOTER (surface: {surface_hex}) | Slide-Over Bag"],
         ]
         m_rows = [
-            "MOBILE (390px) — Bar + [Bag]",
-            "Editorial Product Hero (90svh)",
-            "Filter Chips + 1-Col Grid",
-            "PDP Gallery + Sticky Buy Bar",
-            "Craftsmanship Notes & Footer",
+            "MOBILE (390px) — Bar + [Bag (0)]",
+            "Atelier Hero (88svh, H1 + 3:4)",
+            "Scrollable Filter Chips (layoutId)",
+            "1-Col 3:4 Product Stack",
+            "Craft Specs + Slide-Over Bag",
+            "Footer & Safe-Area Inset",
         ]
-    elif vset & {"saas", "ai-tech"}:
+    elif arch == "spatial-webgl-cockpit":
         d_rows = [
-            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Platform · Specs"],
+            ["DESKTOP (1440px) — POINTER-EVENTS-NONE TELEMETRY HUD (z-10) | Brand · Systems · Status"],
             [
-                f"[0%-18%]  {'WEBGL 3D' if intent.wants_webgl else 'KINETIC'} SYSTEM HERO (bg: {bg_hex}, ink: {ink_hex})",
-                "          Interactive System Stage + Telemetry HUD + Primary CTA",
+                f"[0%-20%]  WEBGL / CANVAS SPATIAL COCKPIT HERO (100svh, z-0, bg: {bg_hex}, ink: {ink_hex})",
+                "          Interactive 3D / Shader Stage + Corner Reticles + Mode Switcher (z-20)",
             ],
             [
-                f"[18%-52%] CAPABILITIES & TELEMETRY (max-w: {container_max}, gap: {grid_gap})",
-                "          +------------------------------+  +------------------------+",
-                "          | Subsystem Module 01 (Specs)  |  | Subsystem 02 (Metrics) |",
-                "          +------------------------------+  +------------------------+",
+                f"[20%-54%] SUBSYSTEM TELEMETRY MATRIX (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------------+  +------------------------------+",
+                "          | [01] Kinematics (tabular-num)|  | [02] Perception & LiDAR      |",
+                "          +------------------------------+  +------------------------------+",
             ],
             [
-                "[52%-82%] ARCHITECTURE & BENCHMARKS (Sticky Rail | Spec Tabs)",
-                "          System Diagram / 3D Viewer     | Latency, API & Specs",
+                "[54%-82%] ARCHITECTURE & BENCHMARKS (Sticky Diagram Rail | layoutId Spec Tabs)",
+                "          Live Interactive Spec Inspector | Latency, Endurance & API Matrix",
             ],
-            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+            [f"[82%-100%] ENTERPRISE TERMINAL CTA + FOOTER (surface: {surface_hex})"],
         ]
         m_rows = [
-            "MOBILE (390px) — Bar + [Menu]",
-            "System Hero + Canvas Frame",
-            "Capabilities (1-col cards)",
-            "Collapsible Spec Tabs",
+            "MOBILE (390px) — HUD Bar + [Menu]",
+            "Spatial Stage + 2D Fallback (86svh)",
+            "Telemetry Cards (1-col tabular)",
+            "Collapsible Spec Tabs (layoutId)",
             "Enterprise CTA & Footer",
         ]
-    elif "photography" in vset:
+    elif arch == "tectonic-architectural-grid":
         d_rows = [
-            ["DESKTOP (1440px) — FIXED HEADER (64px) | Name · Archive · About"],
+            ["DESKTOP (1440px) — OPTICAL mix-blend-difference HEADER | Practice · [Coords] · Projects"],
             [
-                f"[0%-18%]  FULL-BLEED VISUAL HERO (bg: {bg_hex}, ink: {ink_hex})",
-                "          Edge-to-Edge Frame + Minimal Title + Index Counter",
+                f"[0%-20%]  TECTONIC ELEVATION HERO (100svh, radius: 0px, bg: {bg_hex}, ink: {ink_hex})",
+                "          Full-Bleed Architectural Plate + 1px Hairline Axes + Title Block",
             ],
             [
-                f"[18%-55%] ASYMMETRIC CONTACT SHEET (max-w: {container_max}, gap: {grid_gap})",
-                "          +------------------------------+  +------------------------+",
-                "          | Series 01 (35mm / Plate)     |  | Series 02 (Editorial)  |",
-                "          +------------------------------+  +------------------------+",
+                f"[20%-58%] DUAL-MODE ARCHIVE (max-w: {container_max}, gap: {grid_gap}) | [Grid] <-> [Tabular]",
+                "          Status Filters (layoutId): All · Delivered · In Progress · R&D",
+                "          +-----------------------------------+  +------------------------+",
+                "          | Cols 1-7: Asymmetric Plate 01     |  | Cols 8-12: Spec Plate  |",
+                "          +-----------------------------------+  +------------------------+",
             ],
             [
-                "[55%-82%] EXHIBITION ARCHIVE & CREDITS (Sticky Year | Preview)",
-                "          Chronological Index Table      | Active Frame Preview",
+                "[58%-84%] SPATIAL SECTION & R&D MONOGRAPH (Sticky Axis | Elevation Track)",
+                "          1px Horizontal Scale Progress Bar | Structural Material Ledger",
             ],
-            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+            [f"[84%-100%] MONOLINE COMMISSION TRIGGER + FOOTER (surface: {surface_hex})"],
         ]
         m_rows = [
-            "MOBILE (390px) — Name + [Menu]",
-            "Full-Bleed Visual Hero (92svh)",
-            "1-Col Editorial Plate Stream",
-            "Archive Index List & Bio",
-            "Representation & Footer",
+            "MOBILE (390px) — Optical Bar + [Menu]",
+            "Tectonic Hero (88svh, 0px radius)",
+            "Toggle: [Grid] / [Tabular List]",
+            "1-Col Elevation Plates & Specs",
+            "Monoline Commission Footer",
         ]
-    else:
-        hero_tag = "MOTION HERO STAGE" if intent.motion_level == "high" else "EDITORIAL HERO STAGE"
+    elif arch == "dual-tone-atelier-split":
         d_rows = [
-            ["DESKTOP (1440px) — FIXED HEADER (64px) | Logo · Work · About"],
+            ["DESKTOP (1440px) — HAIRLINE OVERLAY HEADER (64px) | Brand · Index · Practice · Inquire"],
             [
-                f"[0%-18%]  {hero_tag} (100svh, bg: {bg_hex}, ink: {ink_hex})",
-                "          Oversized Display H1 + Visual Canvas + Scroll Cue",
+                f"[0%-22%]  DUAL-TONE INVERTED SPLIT HERO (100svh, 50/50 Animated 1px Seam)",
+                f"          Left Panel ({bg_hex} / {ink_hex}): Masked Display H1 + Statement",
+                f"          Right Panel ({ink_hex} / {bg_hex}): Kinetic Focal Visual + Counter-Scroll",
             ],
             [
-                f"[18%-52%] ASYMMETRIC CASE STUDY GRID (max-w: {container_max}, gap: {grid_gap})",
-                "          +------------------------------+  +------------------------+",
-                "          | Selected Case Study 01       |  | Selected Case Study 02 |",
-                "          +------------------------------+  +------------------------+",
+                f"[22%-56%] EDITORIAL INDEX & SHOWCASE (max-w: {container_max}, gap: {grid_gap})",
+                "          +-----------------------------------+  +------------------------+",
+                "          | Feature Story 01 (2:1 Reel Frame) |  | Companion Plate 02     |",
+                "          +-----------------------------------+  +------------------------+",
             ],
             [
-                "[52%-82%] STUDIO MANIFESTO & CAPABILITIES (Sticky Index | List)",
-                "          Sticky Chapter Counter         | Disciplines & Outcomes",
+                "[56%-84%] DISCIPLINES & OUTCOMES LEDGER (Sticky Chapter Rail | Hairline Rows)",
+                "          Expandable Accordion / 55vw Drawer | Client Sector & Deliverables",
             ],
-            [f"[82%-100%] CTA BAND + STRUCTURAL FOOTER (surface: {surface_hex})"],
+            [f"[84%-100%] CLOSING STATEMENT BAND + FOOTER (surface: {surface_hex})"],
         ]
         m_rows = [
             "MOBILE (390px) — Bar + [Menu]",
-            "Hero Stage (stacked, 92svh)",
-            "Selected Work (1-col stack)",
-            "Capabilities Accordion / List",
+            "Stacked Dual-Tone Split Hero",
+            "Editorial Plates (1-col stack)",
+            "Capabilities Hairline Accordion",
+            "Inquiry Band & Footer",
+        ]
+    elif arch == "floating-dock-gallery":
+        d_rows = [
+            ["DESKTOP (1440px) — OPTICAL TOP MARK + FIXED BOTTOM FLOATING PILL DOCK (z-50)"],
+            [
+                f"[0%-22%]  FULL-BLEED OPTICAL FRAME HERO (100svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Edge-to-Edge Plate Switcher + Monospace Plate Counter (01 / 06)",
+            ],
+            [
+                f"[22%-58%] ASYMMETRIC CONTACT SHEET (max-w: {container_max}, gap: {grid_gap})",
+                "          +------------------------+  +-----------------------------------+",
+                "          | Portrait Plate (3:4)   |  | Landscape Plate (16:10)           |",
+                "          +------------------------+  +-----------------------------------+",
+            ],
+            [
+                "[58%-84%] CHRONOLOGICAL ARCHIVE INDEX (Tabular Year/Medium | Hover Preview Frame)",
+                "          Row Hover Triggers Spring-Tracked Plate Preview",
+            ],
+            [f"[84%-100%] REPRESENTATION & COLOPHON FOOTER (surface: {surface_hex}, safe-area bottom)"],
+        ]
+        m_rows = [
+            "MOBILE (390px) — Top Mark + Bottom Dock",
+            "Full-Bleed Optical Hero (90svh)",
+            "1-Col Editorial Plate Stream",
+            "Chronological Index List",
+            "Colophon + Bottom Dock Clearance",
+        ]
+    elif arch == "interactive-saas-workbench":
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HAIRLINE HEADER (64px) | Brand · Product · Docs · Access"],
+            [
+                f"[0%-22%]  SPLIT INTERACTIVE WORKBENCH HERO (92svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Cols 1-6: Masked Headline + Primary/Secondary Actions + Proof Metric",
+                "          Cols 7-12: Live Clickable Mini-Workbench (layoutId Tabs + Live KPIs)",
+            ],
+            [
+                f"[22%-56%] HAIRLINE ARCHITECTURE BENTO (max-w: {container_max}, gap: {grid_gap})",
+                "          +-----------------------------------+  +------------------------+",
+                "          | Cols 1-7: Live Telemetry Flow     |  | Cols 8-12: API Specs   |",
+                "          +-----------------------------------+  +------------------------+",
+            ],
+            [
+                "[56%-84%] TABBED WORKFLOW & BENCHMARKS (Sticky Left Rail | Animated Panels)",
+                "          Keyboard-Accessible Tabs (layoutId) | Tabular-Nums Latency Table",
+            ],
+            [f"[84%-100%] TRANSPARENT ACCESS BAND + FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
+            "MOBILE (390px) — Bar + [Menu]",
+            "Headline + Interactive Mini-Widget",
+            "1-Col Hairline Architecture Stack",
+            "Tabbed Workflow Accordion",
+            "Access CTA & Footer",
+        ]
+    elif arch == "pinned-narrative-showcase":
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HEADER (64px) + 1px SPRING READING PROGRESS BAR"],
+            [
+                f"[0%-18%]  KINETIC POSTER HERO STAGE (100svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Monumental Masked H1 + Focal Visual Curtain + Scroll Cue",
+            ],
+            [
+                f"[18%-58%] PINNED SCROLL STORY TRACK (240vh sticky stage, max-w: {container_max})",
+                "          +-----------------------------------+  +------------------------+",
+                "          | Sticky Focal Visual Frame (100vh) |  | Chapters 01 -> 03      |",
+                "          +-----------------------------------+  +------------------------+",
+            ],
+            [
+                "[58%-84%] INTERACTIVE DETAIL MATRIX (Filter Chips | Aspect-Locked Grid)",
+                "          Expandable Detail Cards + Tabular Outcomes",
+            ],
+            [f"[84%-100%] CLOSING MANIFESTO CTA + FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
+            "MOBILE (390px) — Bar + 1px Progress",
+            "Poster Hero Stage (88svh)",
+            "Sequential Chapters (unpinned stack)",
+            "Filterable Detail Stack",
+            "Closing CTA & Footer",
+        ]
+    else:  # asymmetric-kinetic-studio
+        d_rows = [
+            ["DESKTOP (1440px) — FIXED HAIRLINE HEADER (64px) | Studio · Work · Capabilities · Inquire"],
+            [
+                f"[0%-20%]  KINETIC EDITORIAL HERO STAGE (100svh, bg: {bg_hex}, ink: {ink_hex})",
+                "          Cols 1-8: Masked Line-Stagger H1 + Magnetic CTA + Coordinate Index",
+                "          Cols 9-12: Live Reel/Showcase Preview Frame (Scroll-Linked Exit)",
+            ],
+            [
+                f"[20%-56%] ASYMMETRIC 7/5 & 5/7 WORK GRID (max-w: {container_max}, gap: {grid_gap})",
+                "          Discipline Filter Pills (layoutId): All · Identity · Motion · Web",
+                "          +-----------------------------------+  +------------------------+",
+                "          | Cols 1-7: Case Study 01 (2:1)     |  | Cols 8-12: Study 02    |",
+                "          +-----------------------------------+  +------------------------+",
+            ],
+            [
+                "[56%-84%] STUDIO MANIFESTO & CAPABILITIES (Sticky Index Rail | Hairline Ledger)",
+                "          Click Any Project -> Animated 55vw Slide-Over Inspection Drawer",
+            ],
+            [f"[84%-100%] HIGH-CONTRAST INQUIRY BAND + ARCHITECTURAL FOOTER (surface: {surface_hex})"],
+        ]
+        m_rows = [
+            "MOBILE (390px) — Bar + [Menu]",
+            "Kinetic Hero (88svh, H1 + CTA + Reel)",
+            "Filter Chips (layoutId) + 1-Col Work",
+            "Capabilities Accordion + Sheet Drawer",
             "Inquiry CTA & Footer",
         ]
 
-    # N4: Dynamic box width so zero lines ever truncate
-    d_width = max(70, max(len(line) for block in d_rows for line in block))
-    m_width = max(32, max(len(line) for line in m_rows))
+    d_width = max(72, max(len(line) for block in d_rows for line in block))
+    m_width = max(36, max(len(line) for line in m_rows))
 
     d_out = ["┌" + "─" * (d_width + 2) + "┐"]
     for bi, block in enumerate(d_rows):
@@ -1428,6 +2289,233 @@ def _build_vertical_wireframe(
     return "\n".join(d_out) + "\n\n" + "\n".join(m_out)
 
 
+def _select_spring_preset(intent: BriefIntent) -> Tuple[str, str]:
+    """Return calibrated (preset_name, spring_config_str) tailored to vertical & mood."""
+    moods = set(intent.mood_keywords)
+    primary_v = intent.verticals[0] if intent.verticals else "design-studio"
+    if "playful" in moods or "bouncy" in intent.raw_brief.lower():
+        return "SPRING_PLAYFUL", "{ type: 'spring', stiffness: 380, damping: 20, mass: 0.8 }"
+    if intent.motion_tier == "refined" or primary_v in ("ecommerce", "fashion", "editorial", "photography", "food-hospitality"):
+        return "SPRING_SILK", "{ type: 'spring', stiffness: 180, damping: 28, mass: 1.0 }"
+    if primary_v in ("architecture", "ai-tech", "saas") or (moods & {"austere", "swiss", "architectural", "technical"}):
+        return "SPRING_CRISP", "{ type: 'spring', stiffness: 320, damping: 34, mass: 0.9 }"
+    return "SPRING_TACTILE", "{ type: 'spring', stiffness: 260, damping: 24, mass: 0.85 }"
+
+
+def _build_hero_choreography_spec(
+    intent: BriefIntent,
+    bg_hex: str,
+    ink_hex: str,
+    border_hex: str,
+    focus_ring: str,
+    reveal_bezier: str,
+    bezier_tuple: str,
+    use_tailwind: bool,
+) -> str:
+    """Build Section 5: Dynamic Hero Choreography (0ms -> 1200ms), Focal Interaction, Scroll Exit & Mobile Degradation."""
+    archetype_desc = {
+        "kinetic-editorial-stage": (
+            f"Full-viewport (`min-height: 100svh`) asymmetric 12-column kinetic editorial stage (`bg: {bg_hex}`, `ink: {ink_hex}`): "
+            f"oversized masked display `H1` spanning columns 1–8 paired with an interactive reel/showcase preview frame in columns 9–12, "
+            f"monospace coordinate eyebrow, hairline framing (`1px solid {border_hex}`), and a live scroll cue."
+        ),
+        "dual-tone-split-hero": (
+            f"Full-viewport (`min-height: 100svh`) 50/50 dual-tone inverted split hero separated by an animated `1px` vertical seam (`{border_hex}`): "
+            f"left column anchors masked display `H1` + primary action on `{bg_hex}`; right column frames the focal visual stage on inverted contrast surface."
+        ),
+        "webgl-spatial-cockpit": (
+            f"Full-viewport (`min-height: 100svh`) multi-plane spatial cockpit: `z-index: 0` interactive WebGL/Canvas shader or 3D mesh stage, "
+            f"`z-index: 10` (`pointer-events: none`) dense monospace telemetry HUD with corner registration reticles and deterministic contrast overlay (`{ink_hex}` on `{bg_hex}`), "
+            f"and `z-index: 20` (`pointer-events: auto`) tactile mode switcher + primary CTA."
+        ),
+        "atelier-product-spotlight": (
+            f"Asymmetric editorial product spotlight (`min-height: 90svh`) pairing serene display typography (`--font-display`) and material notes in columns 1–6 "
+            f"with an aspect-ratio-locked (`3 / 4` or `4 / 5`) tactile hero frame, floating edition spec tag, hairline framing (`1px solid {border_hex}`), and single high-contrast CTA in columns 7–12."
+        ),
+        "full-bleed-optical-frame": (
+            f"Edge-to-edge full-bleed optical hero (`min-height: 100svh`) framed beneath a transparent `mix-blend-mode: difference` floating header backed by a calibrated top gradient scrim "
+            f"(`linear-gradient(to bottom, rgba(0,0,0,0.32) 0%, rgba(0,0,0,0) 22%)` over the hero plate, `pointer-events: none`) so header links keep >= 4.5:1 legibility over bright skies, "
+            f"anchored by a bottom monospace plate counter (`01 / 06`), spatial coordinate rail, and cross-fading focal visual plate."
+        ),
+        "interactive-telemetry-stage": (
+            f"Split 12-column workbench hero (`min-height: 92svh`): crisp display headline, proof metric, and primary/secondary actions on columns 1–6 "
+            f"paired with a live stateful mini-workbench preview on columns 7–12 featuring clickable `layoutId` state tabs and tabular-nums metrics."
+        ),
+    }[intent.hero_archetype]
+
+    if intent.motion_tier == "none":
+        return f"""- **Hero Composition (`{intent.hero_archetype}`)**: {archetype_desc}
+- **Immediate Static Entry (`0ms`, Zero-Motion Mode)**: Render substrate, structural hairlines, display `H1`, focal visual frame, and primary CTA immediately at `opacity: 1` with zero entrance transforms, zero scroll-linked parallax, and zero ambient loops.
+- **Header & Scroll Behavior**: Crisp single-row fixed header (`height: 64px`, hairline bottom divider `{border_hex}` appearing via `0.18s` opacity/border-color transition after `scrollY > 40px`).
+- **Mobile (`390×844`) & Reduced-Motion Contract**: Stack focal media cleanly below `H1` + primary CTA (`min-height: 86svh`, `>= 44×44px` touch targets); maintain instant `opacity: 1` rendering across all devices and under `prefers-reduced-motion: reduce`."""
+
+    if intent.motion_tier == "refined":
+        beat4_refined = {
+            "atelier-product-spotlight": (
+                "Calm `3:4` vessel/product plate optical reveal (`opacity: 0 -> 1`, `scale: 1.025 -> 1.0`, `0.65s`, explicit `aspect-ratio: 3 / 4` lock for `0` CLS) followed by a subtle edition/materiality spec badge settle (`Batch · Clay · Dimensions`)."
+            ),
+            "full-bleed-optical-frame": (
+                "Full-bleed architectural elevation plate optical settle (`opacity: 0 -> 1`, `scale: 1.02 -> 1.0`, `0.65s`) paired with the bottom monospace `01 / 06` interactive plate switcher rail (`ArrowLeft`/`ArrowRight` and click crossfades via `<AnimatePresence mode=\"wait\">`)."
+            ),
+            "dual-tone-split-hero": (
+                "Inverted-contrast right panel curtain settle across the `1px` center seam (`opacity: 0 -> 1`, `scale: 1.02 -> 1.0`, `0.6s`) maintaining crisp dual-tone balance."
+            ),
+        }.get(
+            intent.hero_archetype,
+            "Soft opacity + subtle optical settle (`scale: 1.025 -> 1.0`, `opacity: 0 -> 1`, `0.65s`, explicit aspect-ratio lock to guarantee `0` CLS).",
+        )
+        beat5_refined = (
+            "Clean staggered fade-lift (`translateY(8px) -> 0`, `opacity: 0 -> 1`, `0.42s`) for primary CTA and plate/coordinate controls (`01 / 06` switcher). Zero ambient idle bounce; micro-physics respond solely to deliberate pointer/keyboard interaction."
+            if intent.hero_archetype == "full-bleed-optical-frame"
+            else "Clean staggered fade-lift (`translateY(8px) -> 0`, `opacity: 0 -> 1`, `0.42s`) for primary CTA and edition/materiality metadata. Zero ambient idle bounce; micro-physics respond solely to deliberate pointer/keyboard interaction."
+        )
+        return f"""- **Hero Composition (`{intent.hero_archetype}`)**: {archetype_desc}
+- **Staged Entry Choreography Timeline (`0ms → 950ms` — Refined Editorial Pace)**:
+  - **`0ms–100ms` (Substrate & Hairlines)**: Instant `{bg_hex}` canvas paint (zero white flash, zero LCP-blocking preloader); crisp `1px solid {border_hex}` structural hairlines render immediately.
+  - **`80ms–280ms` (Header & Eyebrow)**: Fixed header (`height: 64px`) and monospace index metadata settle gently (`opacity: 0 -> 1`, `translateY(6px) -> 0`, `0.36s`, ease `{reveal_bezier}`).
+  - **`180ms–680ms` (Masked Display `H1`)**: Line-by-line calm mask reveal inside `overflow: hidden` wrappers (`translateY(44%) -> 0`, `opacity: 0 -> 1`, `delayChildren: 0.18`, stagger `0.05s`, duration `0.56s`, ease `{bezier_tuple}`). First line remains SSR-visible in DOM for immediate LCP.
+  - **`280ms–780ms` (Focal Hero Stage)**: {beat4_refined}
+  - **`420ms–950ms` (Primary CTA & Controls)**: {beat5_refined}
+- **Hero Scroll Transition (`0% → 18%`)**: No scroll-jacking and no heavy parallax travel; after `scrollY > 40px`, smoothly reveal the `1px` header hairline (`{border_hex}`) and update the `1px` top reading-progress bar (`{focus_ring}`).
+- **Mobile (`390×844`) & Reduced-Motion Degradation**: Cap hero to `min-height: 86svh` stacking `H1` + primary CTA above the fold with `>= 44×44px` touch targets; under `prefers-reduced-motion: reduce` (and `<MotionConfig reducedMotion="user">`), collapse all `translateY`/`scale` lifts to instant `<= 160ms` opacity fades."""
+
+    # Expressive / Cinematic Hero Choreography (0ms -> 1200ms)
+    beat4_expressive = {
+        "webgl-spatial-cockpit": (
+            f"Full-bleed `z-0` 3D camera dolly & shader exposure ramp (`uExposure: 0 -> 1`, damped camera settle over `0.85s`, ease `{bezier_tuple}`) layered beneath `z-10` SVG corner registration reticle paths drawing in (`pathLength: 0 -> 1`)."
+        ),
+        "atelier-product-spotlight": (
+            f"Tactile `3:4` focal plate reveal (`clip-path: inset(4% 0 0 0) -> inset(0% 0 0 0)`, `scale: 1.04 -> 1.0`, `0.8s`, ease `{bezier_tuple}`) paired with a calm edition spec badge fade."
+        ),
+        "dual-tone-split-hero": (
+            f"Vertical `1px` seam draws `scaleY: 0 -> 1` while the inverted contrast column sweeps open (`clip-path: inset(0 0 0 8%) -> inset(0 0 0 0%)`, `scale: 1.05 -> 1.0`, `0.82s`, ease `{bezier_tuple}`)."
+        ),
+        "full-bleed-optical-frame": (
+            f"Edge-to-edge optical plate exposure settle (`scale: 1.05 -> 1.0`, `opacity: 0 -> 1`, `0.85s`, ease `{bezier_tuple}`) anchored by the bottom monospace `01 / 06` plate switcher rail."
+        ),
+        "interactive-telemetry-stage": (
+            f"Live interactive mini-workbench container settles (`translateY(16px) -> 0`, `opacity: 0 -> 1`, `0.75s`, ease `{bezier_tuple}`) with its active `layoutId` tab pill and tabular-nums KPI counters hydrating smoothly."
+        ),
+    }.get(
+        intent.hero_archetype,
+        f"Reel/showcase preview curtain reveal (`clip-path: inset(6% 0 0 0) -> inset(0% 0 0 0)`) paired with optical settle (`scale: 1.06 -> 1.0`, `0.85s`, ease `{bezier_tuple}`) inside an aspect-ratio-locked frame (zero CLS).",
+    )
+    beat5_expressive = (
+        "Staggered spring settle (`translateY(16px) -> 0`, `opacity: 0 -> 1`) for `z-20` subsystem mode toggles (`[01] KINEMATICS`, `[02] PERCEPTION`, `[03] PAYLOAD`) and primary enterprise CTA."
+        if intent.hero_archetype == "webgl-spatial-cockpit"
+        else "Staggered spring settle (`translateY(16px) -> 0`, `opacity: 0 -> 1`) for primary CTA and proof/spec strip."
+    )
+    focal_interaction = (
+        "Pointer-reactive WebGL/Canvas shader or 3D camera orbit (normalized device coordinates `[-1, 1]`, damped lerp `0.08`) segregated beneath `pointer-events: none` HUD overlays, plus clickable subsystem mode switches."
+        if intent.wants_webgl
+        else "Fine-pointer magnetic CTA pull (`±8px` clamped via `useMotionValue` + `useSpring`) and subtle pointer-tracked depth shift (`±10px`) on the focal showcase frame, gated strictly on `@media (hover: hover) and (pointer: fine)`."
+    )
+    fallback_note = (
+        " Automatically downgrade WebGL to a crisp 2D `<canvas>` or GPU-lightweight SVG/CSS poster composition on touch/low-power devices (`navigator.hardwareConcurrency <= 4` or `saveData`)."
+        if intent.wants_webgl
+        else ""
+    )
+    reduced_motion_targets = (
+        "all sweeps, parallax, and Lenis scroll inertia"
+        if intent.motion_engine in ("framer-lenis", "gsap-lenis")
+        else ("all 3D shader/camera motion, scroll parallax, and transform sweeps" if intent.motion_engine == "r3f-framer" else "all transform sweeps and scroll-linked motion")
+    )
+    return f"""- **Hero Composition (`{intent.hero_archetype}`)**: {archetype_desc}
+- **Staged Entry Choreography Timeline (`0ms → 1200ms`)**:
+  - **`0ms–120ms` (Substrate & Hairline Axes)**: Immediate `{bg_hex}` canvas paint (zero LCP-blocking splash preloader); structural `1px` hairlines draw via `scaleX: 0 -> 1` (`transform-origin: left`, `0.55s`, ease `{reveal_bezier}`).
+  - **`100ms–320ms` (Header & Monospace Eyebrow)**: Single-row fixed header (`height: 64px`) and index/coordinate eyebrow lift in (`opacity: 0 -> 1`, `translateY(10px) -> 0`, `0.42s`).
+  - **`180ms–720ms` (Kinetic Masked Display `H1`)**: Line-by-line or word-group reveal inside `overflow: hidden` line masks (`translateY(105%) -> 0` / `clip-path: inset(0 0 100% 0) -> inset(0 0 0% 0)`), stagger `0.07s` per line, duration `0.72s`, ease `{bezier_tuple}`. First line mounts in SSR DOM without hiding above-the-fold text from LCP.
+  - **`340ms–900ms` (Focal Hero Stage)**: {beat4_expressive}
+  - **`520ms–1020ms` (Primary CTA & Telemetry Strip)**: {beat5_expressive}
+  - **`900ms–1200ms` (Ambient Idle → Scroll Handoff)**: Interactive hero layer engages cleanly; once `scrollY > 24px`, ambient pointer offsets yield smoothly to scroll-linked exit transforms. Record `sessionStorage` flag so repeat intra-session returns fast-forward intro choreography.
+- **Interactive Focal Stage & Scroll-Linked Hero Exit (`0% → 18%`)**:
+  - **Focal Interactivity**: {focal_interaction}
+  - **Scroll Exit Physics**: Bind `useScroll({{ target: heroRef, offset: ["start start", "end start"] }})` (or ScrollTrigger) to compositor-only transforms: focal stage shifts `y: [0, 72]` and `scale: [1, 1.05]` inside `overflow: hidden`; headline container drifts `y: [0, -28]` with `opacity: [1, 0.25]`; header reveals `1px solid {border_hex}` divider after `scrollY > 40px`.
+- **Mobile (`390×844`) & Reduced-Motion Degradation**: Disable magnetic cursor and pointer parallax on coarse/touch pointers (`@media (hover: none), (pointer: coarse)`), cap hero to `min-height: 88svh` keeping `H1` + primary CTA above the fold with `>= 44×44px` touch targets.{fallback_note} Wrap the root app in `<MotionConfig reducedMotion="user">` + `@media (prefers-reduced-motion: reduce)` so {reduced_motion_targets} collapse to instant `<= 160ms` opacity fades with 100% content visible."""
+
+
+def _build_motion_engine_spec(
+    intent: BriefIntent,
+    vp_span: str,
+    focus_ring: str,
+    surface_hex: str,
+    border_hex: str,
+    primary_bezier: str,
+    reveal_bezier: str,
+    bezier_tuple: str,
+    motion_libs_str: str,
+) -> str:
+    """Build Section 6: Idiomatic Framer Motion (motion/react) or stack-matched motion physics + scroll chapters."""
+    spring_name, spring_cfg = _select_spring_preset(intent)
+    uses_framer = "framer" in intent.motion_engine
+
+    if intent.motion_tier == "none":
+        return f"""- **Scroll Architecture**: Vertical progression spanning `{vp_span}` using `{motion_libs_str}` (motion tier: `none`).
+- **Mid-Page Chapters (`18% → 82%`)**:
+  - Zero scroll-jacking, zero parallax travel, and zero large entrance transforms; keep section transitions strictly static or subtle `<= 180ms` opacity/color feedback on interactive focus/hover.
+  - Clean sticky section navigation rail paired with a crisp `1px` reading-progress rule (`{focus_ring}`).
+- **Footer Arrival (`82% → 100%`)**: Clean structural transition into the closing CTA band and architectural footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
+- **Primary Easing Curves**: `{reveal_bezier}` (state transitions), `{primary_bezier}` (interactive buttons/links).
+- **GPU Compositor & Accessibility Mandate**: Restrict micro-transitions strictly to `opacity`, `color`, `background-color`, and `border-color`, honoring `@media (prefers-reduced-motion: reduce)` globally."""
+
+    if uses_framer:
+        scroll_chapter_lines = (
+            f"  - Calm, damped chapter reveals (`opacity: 0 -> 1`, `y: 12 -> 0`, stagger `0.05s`, `{spring_name}`) triggered once via `whileInView=\"visible\"` with `viewport={{{{ once: true, amount: 0.2 }}}}` — zero scroll-jacking and zero heavy media parallax.\n"
+            f"  - Global `1px` reading-progress hairline (`{focus_ring}`) driven by `useScroll()` → `useSpring(scrollYProgress, {{ stiffness: 120, damping: 24, restDelta: 0.001 }})` animating `scaleX` (`transformOrigin: \"0%\"`)."
+            if intent.motion_tier == "refined"
+            else f"  - Staggered showcase & chapter reveals (`opacity: 0 -> 1`, `y: 24 -> 0`, stagger `0.07s`, ease `{bezier_tuple}`) triggered once via `whileInView=\"visible\"` with `viewport={{{{ once: true, amount: 0.2 }}}}` (never `amount > 0.35`, preventing hidden tall mobile blocks).\n"
+                 f"  - Global `1px` reading-progress bar (`{focus_ring}`) and sticky chapter rail driven by `useScroll()` + `useSpring(scrollYProgress, {{ stiffness: 120, damping: 24, restDelta: 0.001 }})` + `useTransform`.\n"
+                 f"  - Subtle inner-frame media depth (`useScroll({{ target: frameRef, offset: [\"start end\", \"end start\"] }})` → `useTransform(scrollYProgress, [0, 1], [\"-5%\", \"5%\"])`) strictly via GPU `transform` inside `overflow: hidden` frames."
+        )
+        portability_note = (
+            ""
+            if (intent.stack and any(k in intent.stack.lower() for k in ("react", "next")))
+            else " *(For React/Next.js use `motion/react` directly as specified below; for other frameworks replicate the identical spring/cubic-bezier physics, scroll progress hooks, and reduced-motion guard.)*"
+        )
+        lenis_line = (
+            "\n  - **Inertial Scroll Pairing**: Pair Framer Motion with `Lenis` (`duration: 1.1`, disabled automatically under `prefers-reduced-motion: reduce` and touch devices) while keeping native CSS `position: sticky` tracks."
+            if intent.motion_engine == "framer-lenis"
+            else ""
+        )
+        r3f_line = (
+            "\n  - **3D Canvas Bridge**: Drive WebGL/Three.js (`@react-three/fiber` or `three`) camera/shader uniforms from damped Framer Motion `useScroll` / `useMotionValue` progress (`0..1`) without triggering React re-renders per frame."
+            if intent.motion_engine == "r3f-framer"
+            else ""
+        )
+        mask_y = "44%" if intent.motion_tier == "refined" else "105%"
+        stagger_s = "0.05" if intent.motion_tier == "refined" else "0.07"
+        delay_s = "0.18" if intent.motion_tier == "refined" else "0.14"
+        return f"""- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct architectural chapters powered by **{motion_libs_str}** (motion tier: `{intent.motion_tier}`, engine: `{intent.motion_engine}`).{portability_note}
+- **Idiomatic Framer Motion (`motion/react`) Physics Contract**:
+  - **Global Accessibility Root**: Wrap the application shell in `<MotionConfig reducedMotion="user">` so OS reduced-motion preferences automatically neutralize transform travel across every `motion.*` node. `MotionConfig` alone preserves `delayChildren` and opacity durations, so ALSO read `const reduce = useReducedMotion()` and, when `true`, swap hero/variant transitions to `{{ delay: 0, duration: 0.15 }}` (and drop `delayChildren`/`staggerChildren` to `0`) so every reveal settles instantly with 100% content visible.
+  - **Calibrated Spring & Easing Tokens**: Export `{spring_name} = {spring_cfg}` and `EASE_REVEAL = {bezier_tuple}` (`{reveal_bezier}`), plus `EASE_PRIMARY = {_parse_bezier_tuple(primary_bezier)}` (`{primary_bezier}`) from a shared `lib/motion.ts` module.
+  - **Typed Choreography `variants`**: Define reusable `heroContainerVariants` (`staggerChildren: {stagger_s}, delayChildren: {delay_s}`), `maskedLineVariants` (`hidden: {{ y: "{mask_y}", opacity: 0 }}` → `visible: {{ y: "0%", opacity: 1 }}`), and `staggerGridVariants` + `cardItemVariants` with deterministic `custom` index ordering.
+  - **Shared-Element Layout Physics (`<LayoutGroup>` + `layoutId`)**: Animate active filter pills, tab underlines, view-mode toggles, and active navigation indicators via `layoutId="active-indicator"` using `{spring_name}` (zero abrupt DOM swaps).
+  - **Mount / Unmount Choreography (`<AnimatePresence mode="wait">`)**: Wrap navigation drawers, slide-over detail/bag drawers, tab panels, and route transitions in `<AnimatePresence mode="wait">` with crisp `0.24s` exit curves.{lenis_line}{r3f_line}
+- **Mid-Page Chapters (`18% → 82%`)**:
+{scroll_chapter_lines}
+- **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
+- **Strict GPU Compositor Mandate**: Animate ONLY compositor-friendly properties (`transform`: `x`, `y`, `scale`, `rotate`; `opacity`; `clip-path`). Never animate `width`, `height`, `top`, `left`, `margin`, `padding`, or heavy `box-shadow` during scroll or hover."""
+
+    # GSAP + Lenis or CSS Scroll-Driven Animations (non-React stacks / explicit GSAP)
+    scroll_lines = (
+        f"  - Calm section reveals (`opacity: 0 -> 1`, `translateY(12px) -> 0`, `0.35s {reveal_bezier}`) triggered once at `20%` IntersectionObserver threshold — zero scroll-jacking or parallax.\n"
+        f"  - Crisp `1px` reading-progress indicator (`{focus_ring}`) bound via passive scroll progress or CSS `animation-timeline: scroll()`."
+        if intent.motion_tier == "refined"
+        else f"  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.07s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection via `ScrollTrigger` (`once: true`) or `animation-timeline: view()`.\n"
+             f"  - Sticky left-rail chapter indicator during the capabilities/editorial band, paired with a `1px` progress rule (`{focus_ring}`).\n"
+             f"  - Subtle inner-frame media parallax (`±5%` vertical travel inside `overflow: hidden` frames) using compositor-only `transform: translate3d(...)`."
+    )
+    return f"""- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct chapters using **`{motion_libs_str}`** (motion tier: `{intent.motion_tier}`, engine: `{intent.motion_engine}`).
+- **Motion Physics Tokens**:
+  - Primary reveal curve `{reveal_bezier}` (ease-out deceleration); interactive control curve `{primary_bezier}`; calibrated spring feel `{spring_name} = {spring_cfg}`.
+  - Wrap all `ScrollTrigger` / timeline animations inside `gsap.matchMedia()` checking `(prefers-reduced-motion: no-preference)` and clean up instances on route unmount.
+- **Mid-Page Chapters (`18% → 82%`)**:
+{scroll_lines}
+- **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
+- **Strict GPU Compositor Mandate**: Animate ONLY `transform`, `opacity`, and `clip-path` — zero layout-thrashing properties (`width`, `height`, `top`, `left`)."""
+
+
 def _compute_outer_fence(content: str) -> str:
     runs = re.findall(r"`+", content)
     max_run = max((len(r) for r in runs), default=3)
@@ -1438,50 +2526,56 @@ def compose_master_prompt(
     brief: str,
     stack: Optional[str] = None,
     top_k: int = 4,
+    motion_engine: Optional[str] = None,
     db_path: Path = DEFAULT_COMPOSER_DB_PATH,
     wiki_targets_dir: Path = DEFAULT_FLEET_WIKI_DIR,
     playbooks_dir: Path = DEFAULT_PLAYBOOKS_DIR,
 ) -> Dict[str, Any]:
     """
-    End-to-end grounded prompt synthesis with strict WCAG contrast enforcement,
-    sanitized tokens, motion-level adaptation, playbook distillation, and zero brand leakage.
+    End-to-end grounded prompt synthesis featuring:
+    - Dynamic Hero Choreography (0ms -> 1200ms) across 6 archetypes
+    - Idiomatic Framer Motion (motion/react) & multi-stack physics
+    - 4-Slot Multi-Reference Creative Remix & Signature Interactive Centerpiece
+    - Real Playbook Distillation (including motion-and-hero-choreography.md)
+    - Strict WCAG 2.1 contrast enforcement, non-error accents, and zero brand leakage
     """
-    intent = parse_user_brief(brief, stack_override=stack)
+    intent = parse_user_brief(brief, stack_override=stack, motion_engine_override=motion_engine)
     refs = retrieve_references(brief, intent=intent, top_k=top_k, db_path=db_path)
     playbooks = select_matching_playbooks(intent, playbooks_dir=playbooks_dir)
 
     primary = refs[0]
+    prefer_framer = "framer" in intent.motion_engine
     motion_ref = next(
-        (r for r in refs[1:] if any(k in " ".join(r.get("scroll_libs") or []).lower() for k in ("gsap", "lenis", "framer"))),
-        refs[min(1, len(refs) - 1)],
+        (r for r in refs[1:] if prefer_framer and any("framer" in l.lower() for l in (r.get("scroll_libs") or []))),
+        next(
+            (r for r in refs[1:] if any(k in " ".join(r.get("scroll_libs") or []).lower() for k in ("framer", "gsap", "lenis"))),
+            refs[min(1, len(refs) - 1)],
+        ),
     )
     inter_ref = next(
         (r for r in refs if r["slug"] not in {primary["slug"], motion_ref["slug"]} and (r.get("hover_diffs") or r.get("nav_triggered") or r.get("subpage_paths"))),
         refs[min(2, len(refs) - 1)],
     )
+    counterpoint_ref = next(
+        (r for r in refs if r["slug"] not in {primary["slug"], motion_ref["slug"], inter_ref["slug"]}),
+        refs[-1],
+    )
 
-    # H7/S8: Align provenance table roles strictly with the actual references used
+    # Align 4-slot provenance roles strictly with actual synthesis contributions
     for r in refs:
         if r["slug"] == primary["slug"]:
-            r["assigned_role"] = "Primary Visual & Token Anchor"
+            r["assigned_role"] = "Spatial & Substrate Anchor"
         elif r["slug"] == motion_ref["slug"]:
             r["assigned_role"] = "Motion & Easing Reference"
         elif r["slug"] == inter_ref["slug"]:
             r["assigned_role"] = "Interactive & Route Reference"
+        elif r["slug"] == counterpoint_ref["slug"]:
+            r["assigned_role"] = "Typographic & Structural Counterpoint"
         else:
             r["assigned_role"] = "Supporting Editorial Reference"
 
-    # S1/S2/S7/H2/N2: Harmonize palette with strict WCAG contrast enforcement
-    avoid_garish = not any(k in intent.raw_brief.lower() for k in ("purple", "cyberpunk", "neon", "yellow"))
-    pal = _harmonize_palette(
-        bg_hex=primary["bg_hex"],
-        ink_hex=primary["ink_hex"],
-        surface_hex=primary["surface_hex"],
-        muted_hex=primary["muted_hex"],
-        border_hex=primary["border_hex"],
-        accent_hex=primary["accent_hex"],
-        avoid_garish_accent=avoid_garish,
-    )
+    # 4-Slot Creative Palette Synthesis (materiality warmth + non-error accent + WCAG 2.1 lock)
+    pal, accent_note = _select_creative_palette(refs, intent)
     bg_hex = pal["bg_hex"]
     ink_hex = pal["ink_hex"]
     surface_hex = pal["surface_hex"]
@@ -1491,34 +2585,37 @@ def compose_master_prompt(
     focus_ring = pal["focus_ring"]
     polarity_label = "Light-Substrate" if primary["polarity"] == "light" else "Dark-Substrate"
 
-    # S6/H4/N6/R3-1: Sanitized font stacks with vertical/mood-aware loadable pairings
+    # Multi-ref typographic cross-pollination (vertical + mood aware; R4-1 raw font sanitization)
     primary_v = intent.verticals[0] if intent.verticals else "design-studio"
-    disp_font = _sanitize_font_stack(primary["display_font"], role="display", vertical=primary_v, mood_keywords=intent.mood_keywords)
-    body_font = _sanitize_font_stack(primary["body_font"], role="body", vertical=primary_v, mood_keywords=intent.mood_keywords)
-    mono_font = _sanitize_font_stack(primary["mono_font"], role="mono", vertical=primary_v, mood_keywords=intent.mood_keywords)
+    disp_source = primary.get("display_font") or counterpoint_ref.get("display_font") or ""
+    body_source = counterpoint_ref.get("body_font") or primary.get("body_font") or ""
+    mono_source = primary.get("mono_font") or inter_ref.get("mono_font") or ""
+    disp_font = _sanitize_font_stack(disp_source, role="display", vertical=primary_v, mood_keywords=intent.mood_keywords)
+    body_font = _sanitize_font_stack(body_source, role="body", vertical=primary_v, mood_keywords=intent.mood_keywords)
+    mono_font = _sanitize_font_stack(mono_source, role="mono", vertical=primary_v, mood_keywords=intent.mood_keywords)
     h1_contract, h2_contract, body_contract = _normalize_type_scales(
-        primary["h1_scale"], primary["h2_scale"], primary["body_scale"]
+        primary["h1_scale"], primary["h2_scale"], primary["body_scale"], display_font=disp_font
     )
+    h3_contract = _build_h3_scale(primary["h2_scale"], primary["body_scale"], display_font=disp_font)
 
-    # F10/R3-3: Classify easing curves (ease-out for reveals, reject negative-y overshoot unless playful/bouncy)
+    # Easing curves synthesized from motion_ref + primary
     allow_overshoot = any(k in intent.raw_brief.lower() for k in ("bouncy", "spring", "playful"))
     raw_beziers = list(dict.fromkeys((motion_ref.get("beziers") or []) + (primary.get("beziers") or [])))
     primary_bezier, reveal_bezier = _classify_beziers(raw_beziers, allow_overshoot=allow_overshoot)
+    bezier_tuple = _parse_bezier_tuple(reveal_bezier)
 
-    # F9/N5: Motion libraries gated on wants_webgl & motion_level
-    raw_libs = list(dict.fromkeys((motion_ref.get("scroll_libs") or []) + (primary.get("scroll_libs") or [])))
-    if not intent.wants_webgl:
-        raw_libs = [l for l in raw_libs if "webgl" not in l.lower() and "three" not in l.lower()]
-    if intent.motion_level == "minimal":
-        motion_libs_str = "Native CSS transitions only (no scroll-hijacking or parallax libraries)"
-    elif raw_libs:
-        motion_libs_str = ", ".join(raw_libs[:3])
-    elif intent.motion_level == "high":
-        motion_libs_str = "Lenis Smooth Scroll, GSAP + ScrollTrigger"
-    else:
-        motion_libs_str = "Native CSS transitions + IntersectionObserver"
+    # Motion engine display label
+    motion_libs_map = {
+        "framer-motion": "Framer Motion (`motion/react`)",
+        "framer-lenis": "Framer Motion (`motion/react`) + Lenis Smooth Scroll",
+        "r3f-framer": "Framer Motion (`motion/react`) + Three.js / WebGL Canvas",
+        "gsap-lenis": "GSAP + ScrollTrigger + Lenis Smooth Scroll",
+        "css-scroll": "CSS Scroll-Driven Animations + View Transitions API + IntersectionObserver",
+        "css-minimal": "Native CSS transitions only (no scroll-hijacking or parallax libraries)",
+    }
+    motion_libs_str = motion_libs_map[intent.motion_engine]
 
-    # S12/F10: Clean human-readable hover role names, kebab-case props, >=2 props per rule, >=2 specs
+    # Clean hover physics synthesized across all refs
     def _clean_css_list(val: str) -> str:
         parts = [p.strip() for p in re.split(r",\s*(?![^()]*\))", (val or "").strip()) if p.strip()]
         deduped = list(dict.fromkeys(parts))
@@ -1539,7 +2636,7 @@ def compose_master_prompt(
             if len(props_list) < 2:
                 continue
             seen_hover_roles.add(role_label)
-            dur = _clean_css_list(hd.get("duration", "0.25s"))
+            dur = _clean_css_list(hd.get("duration", "0.24s"))
             raw_ease = _clean_css_list(hd.get("easing", primary_bezier))
             ease = primary_bezier if raw_ease.lower() in ("ease", "ease-in", "ease-out", "ease-in-out", "linear", "") else raw_ease
             hover_specs.append(
@@ -1551,22 +2648,38 @@ def compose_master_prompt(
             break
     if "Primary Button" not in seen_hover_roles and len(hover_specs) < 2:
         hover_specs.append(
-            f"  - **Primary Button**: Animate `background-color`, `color`, and `border-color` over `0.24s` using `{primary_bezier}`."
+            f"  - **Primary Button**: Animate `background-color`, `color`, `border-color`, and subtle `transform: translateY(-1px)` over `0.22s` using `{primary_bezier}`."
         )
     if len(hover_specs) < 2:
         hover_specs.append(
-            f"  - **Showcase Card**: Subtle hairline border highlight (`{focus_ring}`) and smooth `opacity` / `transform` emphasis over `0.32s` using `{reveal_bezier}`."
+            f"  - **Showcase Card**: Crisp hairline border emphasis (`{focus_ring}`) and smooth inner-media `transform: scale(1.03)` / `opacity` transition over `0.32s` using `{reveal_bezier}`."
         )
 
-    # H1/N3/S5/S9: Valid ascending CSS radii (no pill text in :root!), clamped container_max <= 1440px
+    # Spatial tokens: blend container/grid with architectural & hardware discipline
     container_max = _sanitize_container_max(primary["container_max"])
     grid_pad = _sanitize_css_length(primary["grid_pad"], min_px=16.0, max_px=64.0, fallback="24px")
     grid_gap = _sanitize_css_length(primary["grid_gap"], min_px=12.0, max_px=32.0, fallback="24px")
     radii, has_pill_from_list = _sanitize_radii(primary.get("radii") or [])
     has_pill = bool(primary.get("has_pill_radius") or has_pill_from_list)
-    r_sm, r_md = radii[0], radii[1]
+
+    if intent.layout_archetype == "tectonic-architectural-grid":
+        r_sm, r_md = "0px", "0px"
+        has_pill = False
+    elif intent.layout_archetype == "spatial-webgl-cockpit":
+        r_sm, r_md = "2px", "4px"
+    elif intent.layout_archetype == "luxury-atelier-commerce" and (set(intent.mood_keywords) & {"minimal", "luxury", "editorial"}):
+        p0 = min(4, int(round(float(re.match(r"([0-9.]+)", radii[0]).group(1)))))
+        p1 = min(8, max(p0 + 2, int(round(float(re.match(r"([0-9.]+)", radii[1]).group(1))))))
+        r_sm, r_md = f"{p0}px", f"{p1}px"
+    else:
+        r_sm, r_md = radii[0], radii[1]
+
     max_r_px = float(re.match(r"([0-9.]+)", r_md).group(1)) * (16.0 if r_md.endswith("rem") else 1.0)
-    radius_character = "sharp, architectural" if max_r_px <= 8 else ("balanced, disciplined" if max_r_px <= 16 else "soft, tactile")
+    radius_character = (
+        "strictly orthogonal (0px tectonic blueprint corners)"
+        if max_r_px == 0
+        else ("sharp, architectural" if max_r_px <= 8 else ("balanced, disciplined" if max_r_px <= 16 else "soft, tactile"))
+    )
 
     root_lines = [
         f"  --canvas-bg: {bg_hex};",
@@ -1590,11 +2703,14 @@ def compose_master_prompt(
     root_lines.extend([
         f"  --ease-primary: {primary_bezier};",
         f"  --ease-reveal: {reveal_bezier};",
+        "  --dur-fast: 180ms;",
+        "  --dur-base: 320ms;",
+        "  --dur-hero: 720ms;",
     ])
     root_vars_block = "\n".join(root_lines)
     radii_doc = f"`{r_sm}` (`--radius-sm`), `{r_md}` (`--radius-md`)" + (", `9999px` (`--radius-pill`)" if has_pill else "")
 
-    # H6/N5: Align nav_transition with intent.stack
+    # Navigation transition aligned to target stack
     routes = _build_default_routes(intent)
     routes_md = "\n".join(f"  - **`{path}`**: {desc}" for path, desc in routes)
     if intent.stack and any(k in intent.stack.lower() for k in ("next.js", "react", "svelte", "nuxt", "vue")):
@@ -1607,79 +2723,51 @@ def compose_master_prompt(
             else "Multi-page transitions with View Transitions API cross-fade"
         )
 
-    # S4/S8/H5/N5: Viewport-multiple pacing + motion_level branching (no parallax/kinetic copy when minimal!)
-    ref_vh_mult = max(4, min(10, int(round(int(motion_ref.get("max_scroll_height") or 5400) / 900.0))))
+    # Viewport pacing & rhythm
+    ref_vh_mult = max(4, min(9, int(round(int(motion_ref.get("max_scroll_height") or 5400) / 900.0))))
     if intent.motion_level == "minimal":
         vp_span = f"~{min(6, max(4, ref_vh_mult))} viewports"
         rhythm_line = (
             f"**Measured Editorial Rhythm**: Alternate generous negative-space framing with tightly bounded "
-            f"typography blocks (`max-width: {container_max}`) and hairline dividers (`1px solid {border_hex}`) so hierarchy reads cleanly without motion clutter."
-        )
-        mid_motion_block = (
-            f"  - Calm section transitions using subtle opacity fades (`0.22s {reveal_bezier}`) triggered once at `15%` intersection — zero scroll-jacking, zero parallax, and zero large translate sweeps.\n"
-            f"  - Clean sticky section navigation rail paired with a crisp `1px` reading-progress rule (`{focus_ring}`)."
+            f"typography blocks (`max-width: {container_max}`) and crisp `1px solid {border_hex}` hairline dividers so hierarchy breathes cleanly without motion clutter."
         )
     else:
         vp_span = f"~{max(5, ref_vh_mult)} viewports"
         rhythm_line = (
-            f"**Tactile Grid & Rhythm**: Alternate full-bleed kinetic visual moments with tightly bounded "
-            f"editorial typography blocks (`max-width: {container_max}`) so each vertical chapter has distinct pacing."
-        )
-        mid_motion_block = (
-            f"  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.08s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection.\n"
-            f"  - Sticky left-rail chapter indicator during the capabilities/editorial band, paired with a `1px` progress indicator (`{focus_ring}`).\n"
-            f"  - Subtle media parallax (`±5%` vertical travel inside `overflow: hidden` frames) using compositor-only `transform: translate3d(...)`."
+            f"**Tactile Grid & Rhythm**: Alternate full-bleed visual chapters with asymmetric modular "
+            f"typography blocks (`max-width: {container_max}`) so every scroll band establishes distinct spatial pacing."
         )
 
-    hero_directive = {
-        "choreographed-motion-hero": (
-            f"Full-viewport (`100svh`) choreographed motion hero: masked display headline line-by-line reveal "
-            f"(`translateY(105%) -> 0` over `0.8s` with `{reveal_bezier}`), ambient kinetic visual/media stage "
-            f"responding smoothly to initial scroll (`0% -> 18%`), and a crisp single-row fixed header "
-            f"(`height: 64px`, hairline bottom border `{border_hex}` appearing after `scrollY > 40px`)."
-        ),
-        "webgl-interactive-hero": (
-            f"Full-viewport (`100svh`) interactive WebGL/Canvas hero stage with pointer-reactive shader/mesh "
-            f"and deterministic high-contrast typography overlay (`{ink_hex}` on `{bg_hex}`), gracefully falling back "
-            f"to a high-craft CSS/SVG composition when WebGL or reduced-motion is active."
-        ),
-        "editorial-product-hero": (
-            f"Asymmetric editorial product hero (`min-height: 88svh`) pairing oversized display typography with a "
-            f"high-resolution hero product frame, tactile hairline framing (`1px solid {border_hex}`), and a single high-contrast primary CTA."
-        ),
-        "editorial-architectural-hero": (
-            f"Precision architectural hero (`min-height: 88svh`) anchored by generous negative space, crisp "
-            f"modular grid guides, and oversized display typography (`--font-display`)."
-        ),
-    }[intent.hero_style]
+    # Real distilled playbook recipes (not discarded headings!)
+    distilled_recipes: List[str] = []
+    for pb in playbooks:
+        for rec in (pb.get("recipes") or []):
+            if rec not in distilled_recipes:
+                distilled_recipes.append(rec)
+    playbook_mandates_md = "\n".join(f"  - **Playbook Craft Pattern**: {rec}" for rec in distilled_recipes[:3])
+    playbook_section = f"\n{playbook_mandates_md}" if playbook_mandates_md else ""
 
-    # R3-4: Imperative, domain-matched playbook directives (never raw meta headings)
-    vertical_playbook_directives: Dict[str, str] = {
-        "design-studio": "Enforce asymmetric editorial grids with high-contrast typographic hierarchy and aspect-ratio-locked case-study media.",
-        "agency": "Balance kinetic showcase pacing with crisp capability tables, hairline framing, and instant inquiry conversion paths.",
-        "ecommerce": "Keep product discovery filters, variant selection, and sticky purchase actions synchronized with zero layout shift.",
-        "fashion": "Frame editorial lookbook photography with generous negative space, crisp 1px hairlines, and frictionless size/bag drawers.",
-        "ai-tech": "Segregate interactive WebGL/canvas pointer layers from crisp HUD typography, technical specs, and deterministic telemetry overlays.",
-        "saas": "Pair clear product-architecture visuals with keyboard-accessible interactive tabs, tabular-num metrics, and uncluttered density.",
-        "photography": "Prioritize edge-to-edge visual framing, restrained captions, and chronological archive indexes without heavy UI chrome.",
-        "architecture": "Use strict modular grid elevation lines, generous margins, and restrained serif/monoline typographic annotations.",
-    }
-    directive = vertical_playbook_directives.get(primary_v, "")
-    playbook_mandate = f"\n  - **Domain Playbook Discipline**: {directive}" if (playbooks and directive) else ""
+    # Creative Signature Centerpiece & Domain Data Schema
+    centerpiece_spec, domain_data_spec = _build_signature_centerpiece(intent)
 
-    # N5: Stack-agnostic CSS aspect-ratio unless Tailwind is explicitly in intent.stack
+    # Stack-aware aspect ratio & deliverables
     use_tailwind = bool(intent.stack and "tailwind" in intent.stack.lower())
-    aspect_spec = "`aspect-[4/3]` / `aspect-[16/10]`" if use_tailwind else "`aspect-ratio: 4 / 3` / `16 / 10`"
+    aspect_spec = (
+        "`aspect-[3/4]` / `aspect-[4/3]`"
+        if (use_tailwind and primary_v in ("ecommerce", "fashion"))
+        else ("`aspect-[4/3]` / `aspect-[16/10]`" if use_tailwind else ("`aspect-ratio: 3 / 4` / `4 / 3`" if primary_v in ("ecommerce", "fashion") else "`aspect-ratio: 4 / 3` / `16 / 10`"))
+    )
 
     if intent.stack:
         stack_block = (
             f"- **Target Implementation Stack**: Build with **{intent.stack}**.\n"
-            f"- **Motion Engine**: Integrate `{motion_libs_str}` with a global `prefers-reduced-motion: reduce` guard that disables smooth-scroll hijacking and collapses transforms to clean opacity fades."
+            f"- **Motion Engine**: Integrate **{motion_libs_str}** with a global `prefers-reduced-motion: reduce` guard"
+            + (" and `<MotionConfig reducedMotion=\"user\">`." if "framer" in intent.motion_engine else " that disables smooth-scroll hijacking and collapses transforms to clean opacity fades.")
         )
     else:
         stack_block = (
             f"- **Target Implementation Stack**: Stack-agnostic — implement cleanly in the user's chosen frontend framework (e.g., React/Next.js, Astro, SvelteKit, or semantic HTML/CSS/JS) preserving the exact `:root` token contract, grid geometry, and easing curves above.\n"
-            f"- **Motion Engine**: Wire `{motion_libs_str}` with a mandatory `prefers-reduced-motion: reduce` guard."
+            f"- **Motion Engine**: Wire **{motion_libs_str}** with a mandatory `prefers-reduced-motion: reduce` guard."
         )
 
     typo_line = (
@@ -1688,25 +2776,75 @@ def compose_master_prompt(
         else f"Display stack `{disp_font}` paired with `{body_font}` for readable body copy and `{mono_font}` for technical indices, captions, and metadata."
     )
 
+    hero_section_md = _build_hero_choreography_spec(
+        intent=intent,
+        bg_hex=bg_hex,
+        ink_hex=ink_hex,
+        border_hex=border_hex,
+        focus_ring=focus_ring,
+        reveal_bezier=reveal_bezier,
+        bezier_tuple=bezier_tuple,
+        use_tailwind=use_tailwind,
+    )
+    motion_section_md = _build_motion_engine_spec(
+        intent=intent,
+        vp_span=vp_span,
+        focus_ring=focus_ring,
+        surface_hex=surface_hex,
+        border_hex=border_hex,
+        primary_bezier=primary_bezier,
+        reveal_bezier=reveal_bezier,
+        bezier_tuple=bezier_tuple,
+        motion_libs_str=motion_libs_str,
+    )
+
+    nav_chrome_spec = {
+        "tectonic-architectural-grid": (
+            f"Transparent fixed optical header (`mix-blend-mode: difference`, `color: #ffffff`) on desktop (over full-bleed plates add a subtle calibrated top gradient scrim `rgba(0,0,0,0.32) -> transparent` across the first `22%` of the hero stage for legible contrast; subpages invert crisply against `{bg_hex}`) + accessible full-screen/slide-over menu drawer on mobile (`<= 768px`). Opening animates a crisp curtain (`0.28s {reveal_bezier}`), traps focus, and closes reliably via `Escape`, close button, or backdrop click."
+        ),
+        "floating-dock-gallery": (
+            f"Minimal optical top brand mark + centered floating bottom pill navigation dock (`padding-bottom: env(safe-area-inset-bottom)`) paired with an accessible mobile menu drawer that traps focus and closes via `Escape` or backdrop click."
+        ),
+        "spatial-webgl-cockpit": (
+            f"Fixed `pointer-events: none` telemetry top HUD bar with `pointer-events: auto` brand/nav triggers + accessible mobile command drawer (`0.28s {reveal_bezier}`, focus-trapped, `Escape` close)."
+        ),
+    }.get(
+        intent.layout_archetype,
+        f"Fixed single-row top bar (`height: 64px`) with desktop inline links + accessible mobile/slide-over menu drawer. Opening animates via `<AnimatePresence>` curtain/fade (`0.3s {reveal_bezier}`), traps focus, locks background scroll, and closes reliably via `Escape`, close button, or backdrop click.",
+    )
+
+    interactive_controls_spec = (
+        f"Implement keyboard-accessible filter pills, tabs, and view switchers (`ArrowLeft`/`ArrowRight`/`Enter`) with a shared-element `layoutId` active indicator (`{focus_ring}`) and smooth `<AnimatePresence mode=\"wait\">` panel swaps — zero jarring full-page reflows."
+        if "framer" in intent.motion_engine
+        else f"Implement keyboard-accessible filter pills and tabs (`ArrowLeft`/`ArrowRight`/`Enter`) with a crisp animated underline/pill indicator (`{focus_ring}`) and zero jarring full-page reflows."
+    )
+
     vertical_display = ", ".join(VERTICAL_LABELS.get(v, v.replace("-", " ").title()) for v in intent.verticals[:2])
-    hero_display = intent.hero_style.replace("-", " ").title().replace("Webgl", "WebGL")
+    hero_display = intent.hero_archetype.replace("-", " ").title().replace("Webgl", "WebGL")
+    layout_display = intent.layout_archetype.replace("-", " ").title().replace("Webgl", "WebGL").replace("Saas", "SaaS")
     wireframe_block = _build_vertical_wireframe(
         intent, bg_hex, ink_hex, surface_hex, container_max, grid_gap
     )
 
-    # S10/H8/N7: Sanitize blueprint-derived body first, then insert user brief untouched via sentinel
+    hero_sec5_heading = {
+        "none": "## 5. Dynamic Hero Choreography (`0ms` Immediate Static Paint)",
+        "refined": "## 5. Dynamic Hero Choreography (`0ms → 950ms` & Refined Scroll Transition)",
+    }.get(intent.motion_tier, "## 5. Dynamic Hero Choreography (`0ms → 1200ms` & Scroll-Linked Exit)")
+
     brief_sentinel = "__USER_BRIEF_SENTINEL__"
     raw_fenced = f"""# Master Zero-Shot Frontend Generation Prompt
 
 > **User Brief**: {brief_sentinel}
-> **Synthesized Design Archetype**: {polarity_label} · {vertical_display} · {hero_display}
+> **Synthesized Design Archetype**: {polarity_label} · {vertical_display} · {hero_display} · {layout_display}
 
-## 1. Visual Persona, Brand Positioning & Anti-AI-Slop Mandates
-- **Original Identity**: Create an original, cohesive brand identity and authentic domain-specific copy tailored strictly to the user's brief (`{brief_sentinel}`). Never use Latin placeholder copy or third-party brand names.
+## 1. Visual Persona, Creative Invention & Anti-AI-Slop Mandates
+- **Original Brand Invention (Zero Cloning)**: Invent a memorable, cohesive original brand name, positioning statement, and authentic domain-specific copy tailored strictly to `{brief_sentinel}`. Synthesize spatial rhythm, token math, and motion physics from this contract — NEVER clone any existing site, copy third-party brand names, or use Latin placeholder text.
+- **Signature Interactive Centerpiece**: {centerpiece_spec}
+- **Authentic Domain Data Schema**: {domain_data_spec}
 - **Anti-AI-Slop Mandates**:
   - **Zero generic SaaS clichés**: No purple-blue hero gradients, no soft floating 3-column feature cards with drop shadows, no generic stock icons, and no unmotivated glassmorphism blobs.
-  - **Chromatic Discipline**: Enforce strict `{polarity_label.lower()}` polarity (`{bg_hex}` primary canvas, `{ink_hex}` primary ink, `{surface_hex}` elevated surface, `{accent_hex}` interactive accent, `{focus_ring}` high-contrast focus ring) with `1px solid {border_hex}` structural hairlines instead of heavy box-shadows.
-  - {rhythm_line}{playbook_mandate}
+  - **Chromatic Discipline**: Enforce strict `{polarity_label.lower()}` polarity (`{bg_hex}` primary canvas, `{ink_hex}` primary ink, `{surface_hex}` elevated surface, `{accent_hex}` interactive accent — {accent_note}, `{focus_ring}` high-contrast focus ring) with `1px solid {border_hex}` structural hairlines instead of heavy box-shadows.
+  - {rhythm_line}{playbook_section}
 
 ## 2. Harmonized Design Token Contract (`:root`)
 ```css
@@ -1716,54 +2854,54 @@ def compose_master_prompt(
 ```
 - **Semantic Color Contract (WCAG 2.1 Verified)**:
   - Primary Canvas Substrate: `{bg_hex}`
-  - Elevated Surface / Secondary Panel: `{surface_hex}`
-  - Primary Typography Ink: `{ink_hex}` (`{wcag_contrast(ink_hex, bg_hex):.2f}:1` vs canvas — WCAG AA/AAA)
-  - Secondary / Muted Copy: `{muted_hex}` (`{wcag_contrast(muted_hex, bg_hex):.2f}:1` vs canvas — WCAG AA)
+  - Elevated Surface / Secondary Panel: `{surface_hex}` (visible lift vs canvas)
+  - Primary Typography Ink: `{ink_hex}` (`{wcag_contrast(ink_hex, bg_hex):.2f}:1` vs canvas, `{wcag_contrast(ink_hex, surface_hex):.2f}:1` vs surface — WCAG AA/AAA)
+  - Secondary / Muted Copy: `{muted_hex}` (`{wcag_contrast(muted_hex, bg_hex):.2f}:1` vs canvas, `{wcag_contrast(muted_hex, surface_hex):.2f}:1` vs surface — WCAG AA)
   - Interactive Accent: `{accent_hex}` (`{wcag_contrast(accent_hex, bg_hex):.2f}:1` vs canvas)
   - Focus Ring & Progress Indicator: `{focus_ring}` (`{wcag_contrast(focus_ring, bg_hex):.2f}:1` vs canvas)
   - Structural Hairline Border: `{border_hex}`
-- **Corner Radius Scale**: {radii_doc} — keep radii {radius_character} and consistent across cards, buttons, and media frames.
+- **Corner Radius Scale**: {radii_doc} — keep radii {radius_character} and strictly consistent across cards, buttons, and media frames.
 
 ## 3. Typography & Editorial Hierarchy Contract
-- **Font Pairing**: {typo_line}
+- **Font Pairing**: {typo_line} Load all declared Google Fonts cleanly via `next/font/google` (or `<link>` with `display=swap`) so zero system fallback fonts render.
 - **Type Scale & Rhythm**:
   - **Hero Display (`H1`)**: {h1_contract}
   - **Section Heading (`H2`)**: {h2_contract}
+  - **Card / Sub-Section Heading (`H3`)**: {h3_contract}
   - **Body Copy (`p`)**: {body_contract}
-  - **Index / Metadata (`mono` / `label`)**: `0.75rem`–`0.8125rem`, uppercase or tabular-nums (`font-variant-numeric: tabular-nums`), `0.06em` tracking, `{muted_hex}`.
+  - **Index / Metadata (`mono` / `label`)**: `0.75rem`–`0.8125rem`, uppercase or `font-variant-numeric: tabular-nums`, `0.06em` tracking, `{muted_hex}`.
 
-## 4. Spatial Grid, Viewport Geometry & Responsive Reflow (`1440px` → `390px`)
-- **Desktop (`1440×900`)**: `max-width: {container_max}`, lateral padding `{grid_pad}`, modular 12-column CSS Grid with `gap: {grid_gap}`.
-- **Mobile (`390×844`)**: Single-column fluid stack, `16px`–`20px` lateral padding, touch targets `>= 44×44px`, full-screen or slide-over nav drawer triggered from a compact fixed top bar.
+## 4. Spatial Architecture, Viewport Geometry & Responsive Reflow (`1440px` → `390px`)
+- **Layout Archetype**: `{intent.layout_archetype}` (`{layout_display}`).
+- **Desktop (`1440×900`)**: `max-width: {container_max}`, lateral padding `{grid_pad}`, modular 12-column CSS Grid with `gap: {grid_gap}` and explicit media aspect-ratio locks ({aspect_spec}).
+- **Mobile (`390×844`)**: Single-column fluid stack, `16px`–`20px` lateral padding, touch targets `>= 44×44px`, safe-area inset awareness (`env(safe-area-inset-bottom)`), and zero horizontal overflow (`scrollWidth <= innerWidth`).
 
 ### Structural Layout Schematic (Desktop `1440px` & Mobile `390px`)
 ```
 {wireframe_block}
 ```
 
-## 5. Top-to-Bottom Scroll Choreography & Motion Physics
-- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct content bands using `{motion_libs_str}` (motion intensity: `{intent.motion_level}`).
-- **Hero Stage (`0% → 18%`)**: {hero_directive}
-- **Mid-Page Chapters (`18% → 82%`)**:
-{mid_motion_block}
-- **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `{border_hex}`).
-- **Primary Easing Curves**: `{reveal_bezier}` (hero & section reveals — ease-out deceleration), `{primary_bezier}` (interactive controls & state transitions).
+{hero_sec5_heading}
+{hero_section_md}
 
-## 6. Interactive Micro-Physics & Component States
-- **Navigation Drawer / Menu**: Fixed top bar with desktop inline links + accessible mobile/full-screen menu toggle. Opening animates a crisp curtain/fade (`0.3s {reveal_bezier}`), traps focus, and closes reliably via `Escape`, close button, or backdrop click.
+## 6. Motion Physics, Scroll Choreography & Engine Contract
+{motion_section_md}
+
+## 7. Interactive Micro-Physics & Component States
+- **Navigation Chrome & Drawer**: {nav_chrome_spec}
 - **Measured Hover Physics**:
 {chr(10).join(hover_specs)}
-- **Interactive Controls**: Include tactile tab/filter switching with animated underline/pill indicator and keyboard arrow/Enter accessibility; zero jarring full-page reflows.
+- **Interactive Controls & Shared-Element State**: {interactive_controls_spec}
 
-## 7. Multi-Page Route Architecture & Transitions
-- **Navigation Transition Pattern**: `{nav_transition}` — preserve the global header/footer shell and design tokens across routes with smooth `220ms–350ms` transitions.
+## 8. Multi-Page Route Architecture & Transitions
+- **Navigation Transition Pattern**: `{nav_transition}` — preserve the global header/footer shell and `:root` design tokens across routes with smooth `220ms–320ms` transitions.
 - **Core Routes to Scaffold**:
 {routes_md}
 
-## 8. Technical Deliverables & Implementation Constraints
+## 9. Technical Deliverables, Performance & Verification Checklist
 {stack_block}
-- **Performance & Accessibility**: Lazy-load below-the-fold media with explicit aspect ratios ({aspect_spec}) to prevent CLS, keep all interactive elements keyboard-focusable with visible `{focus_ring}` focus rings (`>= 3:1` contrast), and animate only compositor-friendly properties (`transform`, `opacity`, `clip-path`).
-- **Verification Checklist**: Confirm `1440×900` desktop and `390×844` mobile layouts have zero horizontal overflow, clean vertical progression from Hero (`0%`) to Footer (`100%`), working nav drawer + Escape close, and exact adherence to the `:root` palette and typography contract above."""
+- **Performance & Accessibility**: Lazy-load below-the-fold media with explicit aspect ratios ({aspect_spec}) to prevent CLS, keep all interactive elements keyboard-focusable with visible `{focus_ring}` focus rings (`>= 3:1` contrast), and animate strictly compositor-only properties (`transform`, `opacity`, `clip-path`).
+- **Verification Checklist**: Confirm `1440×900` desktop and `390×844` mobile layouts have zero console errors, zero broken images, zero horizontal overflow, hero + primary CTA visible above the fold within `1400ms`, working interactive controls + nav drawer (`Escape` close), clean `prefers-reduced-motion: reduce` fallback, and exact adherence to the `:root` palette and webfont contract above."""
 
     fenced_prompt = _sanitize_brand_leaks(raw_fenced, refs, user_brief=intent.raw_brief).replace(
         brief_sentinel, intent.raw_brief
@@ -1784,7 +2922,7 @@ def compose_master_prompt(
         )
     pb_links = ", ".join(f"[{pb['title']}]({pb['rel_path']})" for pb in playbooks) or "None"
     conf_note = (
-        f"\n> **Reference Match Confidence**: Moderate (`top_score={primary['match_score']:.2f} < 1.25`) — use references for structural layout and responsive rhythm while tailoring brand mood directly to the user brief."
+        f"\n> **Reference Match Confidence**: Moderate (`top_score={primary['match_score']:.2f} < 1.25`) — use references for structural rhythm and spatial math while inventing brand mood directly from the user brief."
         if float(primary.get("match_score") or 0.0) < 1.25
         else ""
     )
@@ -1792,7 +2930,7 @@ def compose_master_prompt(
     full_markdown = f"""# Composed UI Generation Prompt
 
 > **User Brief**: {intent.raw_brief}  
-> **Parsed Intent**: polarity=`{intent.polarity or 'auto'}`, motion=`{intent.motion_level}`, hero=`{intent.hero_style}`, verticals=`{', '.join(intent.verticals)}`, stack=`{intent.stack or 'stack-agnostic'}`  
+> **Parsed Intent**: polarity=`{intent.polarity or 'auto'}`, motion=`{intent.motion_level}` (`tier={intent.motion_tier}`, `engine={intent.motion_engine}`), hero=`{intent.hero_archetype}`, layout=`{intent.layout_archetype}`, verticals=`{', '.join(intent.verticals)}`, stack=`{intent.stack or 'stack-agnostic'}`  
 > **Matched Playbooks**: {pb_links}  
 > **Note**: Reference links below are relative to the `fleet/` repository root. Attach `desktop-journey.webp` and `mobile-journey.webp` when invoking a multimodal coding model.{conf_note}
 
@@ -1828,14 +2966,17 @@ def validate_composed_prompt(
     wiki_targets_dir: Path = DEFAULT_FLEET_WIKI_DIR,
 ) -> Dict[str, Any]:
     """
-    S1/S2/S5/S9/S10/S11/H1/N2/N3/N4: Comprehensive deterministic quality gate:
-    - All 8 sections, >= 100 lines, valid :root CSS syntax, cubic-bezier(), 1440px/390px specs
+    Comprehensive deterministic Part A quality gate aligned with rubric_9_5.md:
+    - All 9 sections, >= 120 lines, valid :root CSS syntax, cubic-bezier(), 1440px/390px specs
     - Strict polarity luma match
-    - Strict WCAG 2.1 contrast checks (ink >= 4.5:1, muted >= 4.5:1 on bg & surface, focus_ring >= 3.0:1)
-    - Ascending valid CSS radii (--radius-sm <= --radius-md, zero "(pill)" in :root)
-    - Container max-width <= 1440px
-    - Minimal-motion consistency (zero parallax/kinetic sweeps when motion_level == "minimal")
-    - Zero generic AI-slop phrases, zero "[reference-pattern]" placeholders, zero leaked reference brand/domain tokens
+    - Strict WCAG 2.1 contrast checks (ink >= 4.5:1, muted >= 4.5:1 on bg & surface, accent & focus_ring >= 3.0:1)
+    - Surface & hairline border visible separation
+    - Ascending valid CSS radii (--radius-sm <= --radius-md, zero "(pill)" in :root), container <= 1440px
+    - Font hygiene (zero emoji/icon fonts, zero quoted CSS generic keywords)
+    - Dynamic Hero timeline + Framer Motion physics specificity when motion_engine uses Framer Motion
+    - Motion-tier consistency (zero parallax/kinetic sweeps when motion_level == "minimal" or motion_tier == "none")
+    - Stack consistency (zero Tailwind utilities in stack-agnostic prompts; zero raw error accents unless requested)
+    - Signature Interactive Centerpiece present, zero generic AI-slop, zero leaked reference brand/domain tokens
     - All cited reference desktop/mobile WebP filmstrips exist on disk
     """
     issues: List[str] = []
@@ -1845,18 +2986,19 @@ def validate_composed_prompt(
     user_brief = intent.get("raw_brief") or result.get("brief") or ""
 
     lines = fenced.splitlines()
-    if len(lines) < 100:
-        issues.append(f"Composed prompt too short ({len(lines)} lines < 100)")
+    if len(lines) < 120:
+        issues.append(f"Composed prompt too short ({len(lines)} lines < 120)")
 
     required_headings = [
         "## 1. Visual Persona",
         "## 2. Harmonized Design Token Contract",
         "## 3. Typography & Editorial Hierarchy Contract",
-        "## 4. Spatial Grid, Viewport Geometry & Responsive Reflow",
-        "## 5. Top-to-Bottom Scroll Choreography & Motion Physics",
-        "## 6. Interactive Micro-Physics & Component States",
-        "## 7. Multi-Page Route Architecture & Transitions",
-        "## 8. Technical Deliverables & Implementation Constraints",
+        "## 4. Spatial Architecture",
+        "## 5. Dynamic Hero Choreography",
+        "## 6. Motion Physics",
+        "## 7. Interactive Micro-Physics",
+        "## 8. Multi-Page Route Architecture",
+        "## 9. Technical Deliverables",
     ]
     for h in required_headings:
         if h not in fenced:
@@ -1868,6 +3010,12 @@ def validate_composed_prompt(
         issues.append("Missing concrete cubic-bezier() easing curve")
     if "1440" not in fenced or "390" not in fenced:
         issues.append("Missing explicit 1440px desktop / 390px mobile responsive specs")
+    if "prefers-reduced-motion" not in fenced:
+        issues.append("Missing prefers-reduced-motion accessibility guard")
+    if "transform" not in fenced or "opacity" not in fenced or "clip-path" not in fenced:
+        issues.append("Missing compositor-only animation rule (transform, opacity, clip-path)")
+    if "Signature Interactive Centerpiece" not in fenced:
+        issues.append("Missing Signature Interactive Centerpiece originality directive")
     if "[reference-pattern]" in fenced:
         issues.append("Unsanitized '[reference-pattern]' placeholder leaked into fenced prompt")
 
@@ -1880,6 +3028,7 @@ def validate_composed_prompt(
     surf_val = _root_val("--surface-elevated")
     ink_val = _root_val("--ink-primary")
     muted_val = _root_val("--ink-muted")
+    acc_val = _root_val("--accent-primary")
     focus_val = _root_val("--focus-ring")
     r_sm_val = _root_val("--radius-sm")
     r_md_val = _root_val("--radius-md")
@@ -1895,10 +3044,14 @@ def validate_composed_prompt(
 
     if bg_val and ink_val and wcag_contrast(ink_val, bg_val) < 4.5:
         issues.append(f"WCAG AA failure: --ink-primary {ink_val} on {bg_val} = {wcag_contrast(ink_val, bg_val)}:1 (<4.5:1)")
+    if surf_val and ink_val and wcag_contrast(ink_val, surf_val) < 4.5:
+        issues.append(f"WCAG AA failure: --ink-primary {ink_val} on surface {surf_val} = {wcag_contrast(ink_val, surf_val)}:1 (<4.5:1)")
     if bg_val and muted_val and wcag_contrast(muted_val, bg_val) < 4.5:
         issues.append(f"WCAG AA failure: --ink-muted {muted_val} on {bg_val} = {wcag_contrast(muted_val, bg_val)}:1 (<4.5:1)")
     if surf_val and muted_val and wcag_contrast(muted_val, surf_val) < 4.5:
         issues.append(f"WCAG AA failure: --ink-muted {muted_val} on surface {surf_val} = {wcag_contrast(muted_val, surf_val)}:1 (<4.5:1)")
+    if bg_val and acc_val and wcag_contrast(acc_val, bg_val) < 3.0:
+        issues.append(f"WCAG non-text failure: --accent-primary {acc_val} on {bg_val} = {wcag_contrast(acc_val, bg_val)}:1 (<3.0:1)")
     if bg_val and focus_val and wcag_contrast(focus_val, bg_val) < 3.0:
         issues.append(f"WCAG non-text failure: --focus-ring {focus_val} on {bg_val} = {wcag_contrast(focus_val, bg_val)}:1 (<3.0:1)")
     if bg_val and surf_val and abs(hex_luma(surf_val) - hex_luma(bg_val)) < 8.0:
@@ -1907,7 +3060,12 @@ def validate_composed_prompt(
     if bg_val and bord_val and abs(hex_luma(bord_val) - hex_luma(bg_val)) < 18.0:
         issues.append(f"Invisible hairline border: --hairline-border ({bord_val}) too close to --canvas-bg ({bg_val})")
 
-    # R2-1/R2-2: Validate font tokens (no emoji/symbol fonts, no quoted CSS generic families)
+    # Error/default accent leak check
+    if acc_val and acc_val.lower() in NOISY_RAW_ACCENTS:
+        if not re.search(r"\b(?:pure\s+red|primary\s+red|bright\s+red|electric\s+blue)\b", user_brief, re.I):
+            issues.append(f"Noisy raw browser/error accent leaked into --accent-primary: {acc_val}")
+
+    # Validate font tokens (no emoji/symbol fonts, no quoted CSS generic families)
     for ftok in ("--font-display", "--font-body", "--font-mono"):
         fval = _root_val(ftok) or ""
         if any(bad in fval.lower() for bad in BANNED_FONT_SUBSTRINGS):
@@ -1917,7 +3075,7 @@ def validate_composed_prompt(
                 issues.append(f"Quoted CSS generic keyword '{gen}' in {ftok}: {fval}")
 
     if r_sm_val and r_md_val:
-        if "(" in r_sm_val or "(" in r_md_val:
+        if "(" in r_sm_val or "(" in r_md_val or "var(" in r_sm_val or "var(" in r_md_val:
             issues.append(f"Invalid CSS radius syntax in :root: sm={r_sm_val}, md={r_md_val}")
         else:
             sm_m = re.fullmatch(r"([0-9.]+)(px|rem)", r_sm_val)
@@ -1937,11 +3095,33 @@ def validate_composed_prompt(
             if cpx > 1440.0:
                 issues.append(f"--container-max ({cmax_val}) exceeds 1440px desktop viewport")
 
-    # Minimal-motion consistency check
+    # Motion & Framer Motion specificity gates (Part A A2 & A0.6)
     low_fenced = fenced.lower()
-    if intent.get("motion_level") == "minimal":
+    m_level = intent.get("motion_level", "medium")
+    m_tier = intent.get("motion_tier", "expressive" if m_level != "minimal" else "refined")
+    m_engine = intent.get("motion_engine", "framer-motion")
+
+    if m_level == "minimal" or m_tier == "none":
         if "±5% vertical travel" in low_fenced or "full-bleed kinetic visual moments" in low_fenced:
             issues.append("Minimal-motion brief contains contradictory parallax/kinetic directives")
+    if m_tier != "none":
+        if "0ms–" not in fenced and "0ms-" not in fenced:
+            issues.append("Missing staged hero entry timeline (0ms–1200ms) for non-static brief")
+    if "framer" in m_engine and m_tier != "none":
+        for fm_tok in ("MotionConfig", "useReducedMotion", "stiffness", "damping", "once: true", "AnimatePresence", "layoutId"):
+            if fm_tok not in fenced:
+                issues.append(f"Missing required Framer Motion primitive '{fm_tok}' for engine={m_engine}")
+        if m_tier in ("expressive", "cinematic"):
+            if "useScroll" not in fenced or "useTransform" not in fenced:
+                issues.append(f"Missing scroll-linked Framer Motion hooks (useScroll/useTransform) for tier={m_tier}")
+
+    if intent.get("hero_archetype") == "full-bleed-optical-frame" and m_tier != "none" and "scrim" not in low_fenced:
+        issues.append("Missing top gradient scrim for mix-blend-mode: difference optical header over full-bleed plates")
+
+    # Stack consistency check: no Tailwind arbitrary utilities in stack-agnostic prompts
+    stack_str = (intent.get("stack") or "").lower()
+    if "tailwind" not in stack_str and re.search(r"\baspect-\[\d+/\d+\]", fenced):
+        issues.append("Tailwind utility class leaked into stack-agnostic prompt")
 
     for phrase in BANNED_SLOP_PHRASES:
         if phrase in low_fenced:

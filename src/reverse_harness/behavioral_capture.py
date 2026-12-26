@@ -171,13 +171,50 @@ STEP_TELEMETRY_JS = """
       }
     }
 
+    // Lightweight hero-stage telemetry at top of document (y <= 20)
+    let heroHeight = 0;
+    let hasHeroVideo = false;
+    let hasHeroCanvas = false;
+    let hasHeroSvg = false;
+    let h1FontSizePx = 0;
+    if (scrollY <= 20) {
+      const heroEl = document.querySelector('main section, section[class*="hero" i], [class*="hero" i], main > div, main');
+      if (heroEl) {
+        const hr = heroEl.getBoundingClientRect();
+        heroHeight = Math.round(hr.height || 0);
+      }
+      for (const v of Array.from(document.querySelectorAll('video')).slice(0, 12)) {
+        const r = v.getBoundingClientRect();
+        if (r.width >= 80 && r.height >= 60 && r.top < vh && r.bottom > 0) { hasHeroVideo = true; break; }
+      }
+      for (const c of Array.from(document.querySelectorAll('canvas')).slice(0, 12)) {
+        const r = c.getBoundingClientRect();
+        if (r.width >= 80 && r.height >= 60 && r.top < vh && r.bottom > 0) { hasHeroCanvas = true; break; }
+      }
+      for (const sv of Array.from(document.querySelectorAll('svg')).slice(0, 24)) {
+        const r = sv.getBoundingClientRect();
+        if (r.width >= 120 && r.height >= 80 && r.top < vh && r.bottom > 0) { hasHeroSvg = true; break; }
+      }
+      for (const h1 of Array.from(document.querySelectorAll('h1')).slice(0, 8)) {
+        const cs = window.getComputedStyle(h1);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const fs = parseFloat(cs.fontSize || '0') || 0;
+        if (fs > h1FontSizePx) h1FontSizePx = Math.round(fs * 10) / 10;
+      }
+    }
+
     return {
       scrollY,
       scrollHeight,
       innerHeight: vh,
       scrollPct,
       activeLandmark,
-      stickyFixedCount
+      stickyFixedCount,
+      heroHeight,
+      hasHeroVideo,
+      hasHeroCanvas,
+      hasHeroSvg,
+      h1FontSizePx
     };
   } catch (e) {
     return {
@@ -187,6 +224,11 @@ STEP_TELEMETRY_JS = """
       scrollPct: 0,
       activeLandmark: 'Viewport',
       stickyFixedCount: 0,
+      heroHeight: 0,
+      hasHeroVideo: false,
+      hasHeroCanvas: false,
+      hasHeroSvg: false,
+      h1FontSizePx: 0,
       error: String(e)
     };
   }
@@ -201,16 +243,23 @@ SCROLL_LIB_DETECT_JS = """
     const bodyCls = (document.body ? (document.body.className || '') : '').toLowerCase();
     const allScripts = Array.from(document.querySelectorAll('script[src]')).map(s => (s.src || '').toLowerCase()).join(' ');
 
-    if (window.lenis || window.Lenis || htmlCls.includes('lenis') || bodyCls.includes('lenis') || document.querySelector('[data-lenis-prevent]') || allScripts.includes('lenis')) {
+    if (window.lenis || window.Lenis || htmlCls.includes('lenis') || bodyCls.includes('lenis') || document.querySelector('[data-lenis-prevent]') || /(?:^|[\\/_.-])lenis(?:[\\/_.-]|$)/.test(allScripts)) {
       libs.push('Lenis');
     }
-    if (window.gsap || window.ScrollTrigger || document.querySelector('.pin-spacer') || allScripts.includes('gsap') || allScripts.includes('scrolltrigger')) {
+    if (window.gsap || window.ScrollTrigger || document.querySelector('.pin-spacer') || /(?:^|[\\/_.-])(?:gsap|scrolltrigger)(?:[\\/_.-]|$)/.test(allScripts)) {
       libs.push('GSAP/ScrollTrigger');
     }
-    if (window.LocomotiveScroll || htmlCls.includes('has-scroll-smooth') || document.querySelector('[data-scroll-container]') || allScripts.includes('locomotive')) {
+    if (window.LocomotiveScroll || htmlCls.includes('has-scroll-smooth') || document.querySelector('[data-scroll-container]') || /(?:^|[\\/_.-])locomotive(?:[-_]?scroll)?(?:[\\/_.-]|$)/.test(allScripts)) {
       libs.push('Locomotive Scroll');
     }
-    if (document.querySelector('[data-framer-appear-id], [data-projection-id]') || allScripts.includes('framer-motion')) {
+    const framerDomCount = document.querySelectorAll('[class*="framer-"]').length;
+    const hasFramerMotion = Boolean(
+      window.__FRAMER_MOTION__
+      || document.querySelector('[data-framer-appear-id], [data-projection-id], [data-framer-name], [data-framer-component-type]')
+      || framerDomCount >= 3
+      || /(?:framer-motion|motion\\/react|framerusercontent\\.com|framermotion)/i.test(allScripts)
+    );
+    if (hasFramerMotion) {
       libs.push('Framer Motion');
     }
     if (window.fullpage_api || document.querySelector('.fp-section, .fullpage-wrapper')) {
@@ -219,13 +268,27 @@ SCROLL_LIB_DETECT_JS = """
     if (document.querySelector('[data-scrollbar]')) {
       libs.push('Smooth Scrollbar');
     }
-    const canvases = document.querySelectorAll('canvas');
-    if (canvases.length > 0) {
+
+    // Strict Three.js & WebGL/Canvas detection — NEVER match bare English word "three"
+    const canvases = Array.from(document.querySelectorAll('canvas'));
+    const visibleCanvases = canvases.filter(c => {
+      const r = c.getBoundingClientRect();
+      return r.width >= 32 && r.height >= 32;
+    });
+    const hasThreeRuntime = Boolean(
+      window.THREE
+      || document.querySelector('canvas[data-engine*="three" i]')
+      || /(?:[\\/_.-]|^)three(?:\\.min|\\.module|\\.core)?\\.m?js|@react-three|react-three-fiber/i.test(allScripts)
+    );
+    if (hasThreeRuntime) {
+      libs.push('Three.js');
+    }
+    if (visibleCanvases.length > 0 || (canvases.length > 0 && hasThreeRuntime)) {
       libs.push('WebGL/Canvas');
     }
-    return { libs, canvasCount: canvases.length };
+    return { libs, canvasCount: canvases.length, visibleCanvasCount: visibleCanvases.length, hasThreeRuntime };
   } catch (e) {
-    return { libs: [], canvasCount: 0 };
+    return { libs: [], canvasCount: 0, visibleCanvasCount: 0, hasThreeRuntime: false };
   }
 }
 """
@@ -550,6 +613,100 @@ EXTRACT_INTERNAL_LINKS_JS = """
 # ---------------------------------------------------------------------------
 # Pure Python Helpers (Unit-Testable)
 # ---------------------------------------------------------------------------
+
+BENIGN_LOADING_RE = re.compile(
+    r"loading\s+(?:availability|more|results|products|items|inventory|prices|comments|reviews|"
+    r"map|video|image|images|next|previous|100%|complete|done|checkout|cart|shipping|rates)",
+    re.I,
+)
+
+EXPLICIT_WEBGPU_GATE_RE = re.compile(
+    r"this\s+site\s+needs\s+webgpu|requires?\s+webgpu|webgl\s+is\s+not\s+supported|"
+    r"graphics\s+acceleration\s+on|no\s+compatible\s+graphics\s+adapter|"
+    r"your\s+browser\s+(?:does\s+not|doesn't)\s+support\s+web(?:gl|gpu)|"
+    r"can['’]t\s+light\s+in\s+this\s+browser",
+    re.I,
+)
+
+
+def is_genuine_preloader_block(
+    preloader_reason: str,
+    visible_text: str,
+    visible_text_len: Optional[int],
+    hero_metrics: Optional[Dict[str, Any]],
+    keyframes_count: int = 1,
+) -> bool:
+    """
+    Tightened preloader-block heuristic for behavioral_capture.py:
+    Never falsely blocks HTTP 200 pages that already hydrated with visually rich pixels
+    and substantial visible text solely due to benign UI strings like 'Loading availability...'
+    or 'Loading 100%'.
+    """
+    hm = hero_metrics or {}
+    hero_valid = bool(hm.get("valid"))
+    gray_std = float(hm.get("gray_std", 0.0))
+    edge_density = float(hm.get("edge_density", 0.0))
+    hero_is_blank = (not hero_valid) or (gray_std < 8.0 and edge_density < 0.003)
+    if hero_is_blank:
+        return True
+
+    vlen = int(visible_text_len) if visible_text_len is not None else len((visible_text or "").strip())
+    p_reason = (preloader_reason or "").strip()
+
+    # Benign widget copy (e.g., e-commerce "Loading availability..." or completed "Loading 100%")
+    if p_reason and BENIGN_LOADING_RE.search(p_reason):
+        return False
+
+    # If the viewport is visually rich AND has substantial hydrated content (or multi-frame scroll), it's NOT stuck
+    visually_rich = gray_std >= 18.0 and edge_density >= 0.008
+    if visually_rich and (vlen >= 450 or keyframes_count >= 2):
+        return False
+
+    # Otherwise, require genuine short preloader copy (< 350 chars) and matching preloader detector
+    if vlen < 350 and keyframes_count <= 1 and detect_preloader_text(p_reason or visible_text, vlen):
+        return True
+    return False
+
+
+def refine_behavioral_block_reason(
+    block_reason: Optional[str],
+    http_status: Optional[int],
+    title: str,
+    visible_text: str,
+    visible_text_len: Optional[int],
+    hero_metrics: Optional[Dict[str, Any]],
+    keyframes_count: int = 1,
+) -> Optional[str]:
+    """
+    Guard against false-positive WebGPU/preloader blocks on live HTTP 200 renders
+    (e.g., benign 'Loading availability...' widget copy or artistic titles like
+    'I'm having bad dreams' when the page actually rendered rich content without an
+    explicit browser/WebGPU error banner).
+    """
+    if not block_reason or http_status != 200:
+        return block_reason
+
+    v_clean = re.sub(r"\s+", " ", (visible_text or "")).strip()
+    vlen = int(visible_text_len) if visible_text_len is not None else len(v_clean)
+    hm = hero_metrics or {}
+    gray_std = float(hm.get("gray_std", 0.0))
+    edge_density = float(hm.get("edge_density", 0.0))
+    visually_rich = bool(hm.get("valid")) and gray_std >= 22.0 and edge_density >= 0.008
+
+    if block_reason.startswith("Browser/WebGPU Hardware Gate"):
+        has_explicit_gate = bool(EXPLICIT_WEBGPU_GATE_RE.search(v_clean[:500]))
+        if not has_explicit_gate:
+            return None
+        # If rich rendered content exists and the WebGPU string isn't a top-of-page gate banner, don't block
+        if visually_rich and vlen >= 450 and not EXPLICIT_WEBGPU_GATE_RE.search(v_clean[:160]):
+            return None
+
+    if block_reason.startswith("Headless Preloader"):
+        if not is_genuine_preloader_block(block_reason, v_clean, vlen, hm, keyframes_count=keyframes_count):
+            return None
+
+    return block_reason
+
 
 def _load_label_font(size: int = 14) -> ImageFont.ImageFont:
     candidates = [
@@ -1786,6 +1943,18 @@ async def _run_desktop_session(
 
         # Early block check before spending time on scrolling & subpages
         block_reason = detect_block_or_error(http_status, title, visible_text, dom_html, canvas_count, nav_error)
+        if block_reason and block_reason.startswith("Browser/WebGPU Hardware Gate") and http_status == 200:
+            # Verify against rendered hero frame before blocking HTTP 200 sites with artistic copy
+            probe_img = await _capture_viewport_pil(page, tier=tier, timeout_s=5.0)
+            probe_m = (
+                compute_png_visual_metrics(encode_webp_bytes(probe_img), top_fold_height=DESKTOP_MIN_HEIGHT)
+                if probe_img is not None
+                else {"valid": False}
+            )
+            vis_len_chk = (computed_styles.get("domMetrics") or {}).get("visibleTextLen") if computed_styles else len(visible_text)
+            block_reason = refine_behavioral_block_reason(
+                block_reason, http_status, title, visible_text, vis_len_chk, probe_m, keyframes_count=1
+            )
         if block_reason:
             return {
                 "http_status": http_status,
@@ -2083,16 +2252,26 @@ async def _capture_behavioral_impl(
     # Final validity checks
     keyframes = desk.get("keyframes") or []
     hero_m = desk.get("hero_metrics") or {}
+    vis_text_final = desk.get("visible_text") or ""
+    vis_len_final = (
+        ((desk.get("computed_styles") or {}).get("domMetrics") or {}).get("visibleTextLen")
+        or len(vis_text_final)
+    )
+    if block_reason:
+        block_reason = refine_behavioral_block_reason(
+            block_reason,
+            desk.get("http_status"),
+            desk.get("title") or "",
+            vis_text_final,
+            vis_len_final,
+            hero_m,
+            keyframes_count=len(keyframes),
+        )
     if not block_reason and not keyframes:
         block_reason = "Live desktop behavioral capture failed (0 valid keyframes)"
     if not block_reason and desk.get("preloader_stuck"):
         p_reason = (desk.get("preloader_reason") or "").strip()
-        hero_is_blank = (
-            not hero_m.get("valid")
-            or (float(hero_m.get("gray_std", 0.0)) < 8.0 and float(hero_m.get("edge_density", 0.0)) < 0.003)
-        )
-        # Only block on preloader_stuck if text actually matches preloader/loading copy OR hero is solid-blank
-        if detect_preloader_text(p_reason, len(p_reason)) or hero_is_blank:
+        if is_genuine_preloader_block(p_reason, vis_text_final, vis_len_final, hero_m, keyframes_count=len(keyframes)):
             detail = (p_reason or "stuck on unhydrated preloader")[:70]
             block_reason = f"Headless Preloader / Blank Viewport Capture ({detail})"
 
