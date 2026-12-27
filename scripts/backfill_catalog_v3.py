@@ -82,16 +82,8 @@ def measure_catalog_metrics(live_slugs: List[str]) -> Dict[str, int]:
             secs.get(6, ""),
             secs.get(7, ""),
         )
-        beh = load_behavior_bundle(s) or {}
         dom_path = RAW_DIR / s / "dom.html"
         dom = dom_path.read_text(encoding="utf-8", errors="ignore").lower() if dom_path.exists() else ""
-        comp_path = RAW_DIR / s / "computed_styles.json"
-        comp = {}
-        if comp_path.exists():
-            try:
-                comp = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            except Exception:
-                pass
         meta_path = RAW_DIR / s / "metadata.json"
         meta = {}
         if meta_path.exists():
@@ -102,7 +94,7 @@ def measure_catalog_metrics(live_slugs: List[str]) -> Dict[str, int]:
 
         has_three_real = bool(
             re.search(
-                r"three(?:\.min|\.module|\.core)?\.m?js|three\.webglrenderer|@react-three/|react-three-fiber|"
+                r"(?:src=[\"'][^\"']*|/)three(?:\.min|\.module|\.core)?\.m?js\b|three\.webglrenderer|@react-three/|react-three-fiber|"
                 r"data-engine=[\"'][^\"']*three|webgl2?context",
                 dom,
             )

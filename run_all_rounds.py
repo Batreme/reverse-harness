@@ -122,7 +122,7 @@ ANALYTICS_ASSET_RE = re.compile(
 TEMPLATE_TOKEN_RE = re.compile(r"@\[[^\]]+\]|\{\{[^}]+\}\}|\$\{[^}]+\}|<%.*?%>")
 
 DEBRIS_SELECTOR_RE = re.compile(
-    r"(?:^|\b)(?:layer\s+theme|media\(|keyframes|supports|container|font-face)|"
+    r"(?:^|\b)(?:layer\s+theme|media\(|keyframes|supports|container\(|font-face)|"
     r"style\]|toastify|framer-editorbar|onetrust|tarteaucitron|cybot|ot-sdk|ot-hide|"
     r"cookie|consent|yoast|form-control|form-select|form-check|btn-close|"
     r"::?backdrop|file-selector-button|gla11y|sr-only|visually-hidden|\.\.\.",
@@ -273,19 +273,20 @@ def ensure_contrast_hex(fg_hex: str, bg_hex: str, target_ratio: float, toward_he
     fg = normalize_hex(fg_hex)
     bg = normalize_hex(bg_hex)
     tw = normalize_hex(toward_hex)
-    if wcag_contrast_ratio(fg, bg) >= target_ratio and fg != avoid_hex and fg != bg:
+    avoid = normalize_hex(avoid_hex) if avoid_hex else None
+    if wcag_contrast_ratio(fg, bg) >= target_ratio and fg != avoid and fg != bg:
         return fg
     for step in range(1, 41):
         cand = blend_hex(fg, tw, step / 40.0)
-        if cand != bg and cand != avoid_hex and wcag_contrast_ratio(cand, bg) >= target_ratio:
+        if cand != bg and cand != avoid and wcag_contrast_ratio(cand, bg) >= target_ratio:
             return cand
     # Try moving toward pure black or white if toward_hex itself isn't enough
     best_extreme = "#000000" if wcag_contrast_ratio("#000000", bg) >= wcag_contrast_ratio("#ffffff", bg) else "#ffffff"
     for step in range(1, 41):
         cand = blend_hex(fg, best_extreme, step / 40.0)
-        if cand != bg and cand != avoid_hex and wcag_contrast_ratio(cand, bg) >= target_ratio:
+        if cand != bg and cand != avoid and wcag_contrast_ratio(cand, bg) >= target_ratio:
             return cand
-    return best_extreme if best_extreme != avoid_hex else ("#1a1a1a" if best_extreme == "#000000" else "#e5e5e5")
+    return best_extreme if best_extreme != avoid else ("#1a1a1a" if best_extreme == "#000000" else "#e5e5e5")
 
 
 def classify_var_role(name: str, val: str) -> str:
@@ -781,6 +782,13 @@ def extract_ground_truth(
         v = strip_important(re.sub(r"\s+", " ", (v or "")).strip())
         if not re.match(r"^--[a-zA-Z0-9_-]{2,45}$", k) or k.startswith("---"):
             return
+        if "font" in k.lower() and "," in v:
+            parts = [
+                p.strip() for p in v.split(",")
+                if p.strip() and not any(em in p.lower() for em in EMOJI_OR_BAD_FONT_KEYWORDS)
+            ]
+            v = ", ".join(parts)
+        v = v.rstrip(",").strip()
         if not v or len(v) > 75:
             return
         if v.lower().startswith(("before", "after", "hover", "focus", "active", "first-child", "last-child", "nth-", "not(")):
@@ -1097,10 +1105,13 @@ def extract_ground_truth(
         cal_ink = "#0a0a0a" if wcag_contrast_ratio("#0a0a0a", bg_hex) >= wcag_contrast_ratio("#ffffff", bg_hex) else "#ffffff"
         ink_hex, ink_src = (cal_ink, f"WCAG AA contrast-calibrated ink over `{bg_hex}` (original `{ink_hex}` < 4.5:1)")
 
-    # Elevated Surface / Card Substrate: strictly from background-color pool (NEVER == ink_hex or leaked error red!)
+    # Elevated Surface / Card Substrate: strictly from background-color pool (NEVER == ink_hex or leaked error red, and >= 4.5:1 WCAG AA vs ink_hex!)
     surface_candidates = [
         (h, c) for h, c in bg_pool[1:]
-        if h not in (bg_hex, ink_hex) and h not in LEAKED_ACCENT_HEXES and not BAD_COLOR_SEL_RE.search(c)
+        if h not in (bg_hex, ink_hex)
+        and h not in LEAKED_ACCENT_HEXES
+        and not BAD_COLOR_SEL_RE.search(c)
+        and wcag_contrast_ratio(ink_hex, h) >= 4.5
     ]
     if surface_candidates:
         same_polarity = [
@@ -1123,6 +1134,14 @@ def extract_ground_truth(
         if surface_hex in (bg_hex, ink_hex):
             surface_hex = "#141414" if bg_luma < 128 else "#f4f4f2"
         surface_src = f"calibrated elevated surface step over {bg_src}"
+    if wcag_contrast_ratio(ink_hex, surface_hex) < 4.5:
+        step_t = 0.08 if bg_luma < 128 else 0.05
+        cal_surf = blend_hex(bg_hex, ink_hex, step_t)
+        if wcag_contrast_ratio(ink_hex, cal_surf) < 4.5 or cal_surf in (bg_hex, ink_hex):
+            away = "#000000" if hex_luma(ink_hex) >= 128 else "#ffffff"
+            cal_surf = ensure_contrast_hex(bg_hex, ink_hex, 4.6, away, avoid_hex=bg_hex)
+        surface_hex = cal_surf
+        surface_src = f"WCAG AA contrast-calibrated surface over {bg_src}"
 
     # Interactive Accent / Highlight: reject leaked browser/error/cookie hexes & ensure >= 3.0:1 UI contrast
     accent_candidates = [
@@ -1755,7 +1774,7 @@ def extract_ground_truth(
     has_three_real = (
         "Three.js" in beh_libs
         or bool(re.search(
-            r"three(?:\.min|\.module|\.core)?\.m?js|three\.webglrenderer|@react-three/|react-three-fiber|"
+            r"(?:src=[\"'][^\"']*|/)three(?:\.min|\.module|\.core)?\.m?js\b|three\.webglrenderer|@react-three/|react-three-fiber|"
             r"data-engine=[\"'][^\"']*three|webgl2?context",
             dom_lower,
         ))
@@ -2433,7 +2452,7 @@ def build_behavioral_sections(behavior: dict, info: Optional[dict] = None) -> Tu
         ),
         (
             f"- **Scroll & Motion Runtime (`{slug_id}`)**: Implement `{scroll_driver}` progression up to `{max_scroll_h}px` across `{len(desk_kfs)}` chapters "
-            f"via {runtime_engine} (`useScroll`+`useTransform` / `whileInView` `viewport={{ once: true, amount: 0.2 }}`, GPU-only `transform`/`opacity`/`clip-path`, "
+            f"via {runtime_engine} (`useScroll`+`useTransform` / `whileInView` `viewport={{{{ once: true, amount: 0.2 }}}}`, GPU-only `transform`/`opacity`/`clip-path`, "
             f"coarse-pointer `390px` fallback, and `<MotionConfig reducedMotion=\"user\">` / `prefers-reduced-motion: reduce`)."
         ),
     ]

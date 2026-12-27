@@ -774,6 +774,45 @@ class TestBehavioralCaptureV2(unittest.TestCase):
         self.assertEqual(by_path.get("/work/alpha"), "detail")
         self.assertEqual(by_path.get("/home/stub"), "other")
 
+    def test_refine_behavioral_block_reason_and_run_all_rounds_guards(self):
+        """PR review regressions: WebGPU gate in title/blank frame stays blocked; DEBRIS_SELECTOR_RE & ensure_contrast_hex."""
+        from reverse_harness.behavioral_capture import refine_behavioral_block_reason
+        from run_all_rounds import DEBRIS_SELECTOR_RE, ensure_contrast_hex
+
+        # Blank WebGPU gate with explicit notice in title must stay blocked
+        kept = refine_behavioral_block_reason(
+            block_reason="Browser/WebGPU Hardware Gate (requires WebGPU)",
+            http_status=200,
+            title="This site needs WebGPU",
+            visible_text="",
+            visible_text_len=0,
+            hero_metrics={"valid": True, "gray_std": 1.0, "edge_density": 0.0},
+            keyframes_count=1,
+        )
+        self.assertIsNotNone(kept)
+        self.assertIn("WebGPU", kept)
+
+        # Invalid/missing hero_metrics on WebGPU gate must never be unblocked
+        kept_invalid = refine_behavioral_block_reason(
+            block_reason="Browser/WebGPU Hardware Gate (no adapter)",
+            http_status=200,
+            title="WebGPU Demo",
+            visible_text="Fallback loading",
+            visible_text_len=16,
+            hero_metrics={"valid": False},
+            keyframes_count=1,
+        )
+        self.assertIsNotNone(kept_invalid)
+
+        # DEBRIS_SELECTOR_RE must not match normal .hero-container / .site-container classes, but must match @container(...)
+        self.assertIsNone(DEBRIS_SELECTOR_RE.search(".hero-container"))
+        self.assertIsNone(DEBRIS_SELECTOR_RE.search(".site-container"))
+        self.assertIsNotNone(DEBRIS_SELECTOR_RE.search("container(min-width: 600px)"))
+
+        # ensure_contrast_hex normalizes uppercase/3-char avoid_hex
+        out = ensure_contrast_hex("#ffffff", "#000000", 4.5, "#ffffff", avoid_hex="#FFF")
+        self.assertNotEqual(out, "#ffffff")
+
 
 if __name__ == "__main__":
     unittest.main()

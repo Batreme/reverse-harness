@@ -444,6 +444,10 @@ PLAYBOOK_PATTERN_RECIPES: Dict[str, Dict[str, List[str]]] = {
             "Choreograph the Hero entrance across a disciplined `0ms → 1200ms` timeline (substrate/hairlines → header/eyebrow → masked line-stagger `H1` → focal media/stage → CTA/telemetry → ambient-to-scroll handoff) with zero LCP-blocking preloaders.",
             "Calibrate spring physics to aesthetic tone (`stiffness`/`damping`/`mass` without cartoon bounce), animate strictly compositor-only properties (`transform`, `opacity`, `clip-path`), gate magnetic/pointer physics on `(hover: hover) and (pointer: fine)`, and wrap the application in `<MotionConfig reducedMotion=\"user\">`.",
         ],
+        "non_framer": [
+            "Choreograph the Hero entrance across a disciplined `0ms → 1200ms` timeline (substrate/hairlines → header/eyebrow → masked line-stagger `H1` → focal media/stage → CTA/telemetry → ambient-to-scroll handoff) with zero LCP-blocking preloaders.",
+            "Calibrate easing curves to aesthetic tone (without cartoon overshoot), animate strictly compositor-only properties (`transform`, `opacity`, `clip-path`), gate magnetic/pointer physics on `(hover: hover) and (pointer: fine)`, and honor `@media (prefers-reduced-motion: reduce)` globally.",
+        ],
     },
 }
 
@@ -611,26 +615,59 @@ def _harmonize_palette(
     - surface_hex & border_hex are low-chroma neutrals coherent with bg_hex with visible separation
     """
     bg = bg_hex.lower()
-    is_light = hex_luma(bg) >= 110.0
-    fallback_ink = "#111111" if is_light else "#f5f5f7"
+    bg_luma = hex_luma(bg)
+    is_light = bg_luma >= 110.0
+
+    # Choose fallback_ink by highest WCAG contrast so mid-luma chromatic backgrounds
+    # (e.g. #ff2f11, #707070) always achieve >= 4.5:1 AA contrast.
+    dark_cand = "#111111" if wcag_contrast("#111111", bg) >= 4.5 else "#000000"
+    light_cand = "#f5f5f7" if wcag_contrast("#f5f5f7", bg) >= 4.5 else "#ffffff"
+    dark_c = wcag_contrast(dark_cand, bg)
+    light_c = wcag_contrast(light_cand, bg)
+    if dark_c >= light_c:
+        fallback_ink = dark_cand
+        extreme_ink = "#000000"
+        away_hex = "#ffffff"
+    else:
+        fallback_ink = light_cand
+        extreme_ink = "#ffffff"
+        away_hex = "#000000"
 
     ink = _ensure_min_contrast(ink_hex, [bg], fallback_ink, 7.0)
     if wcag_contrast(ink, bg) < 4.5:
-        ink = fallback_ink
+        ink = _ensure_min_contrast(fallback_ink, [bg], extreme_ink, 4.5)
 
-    bg_luma = hex_luma(bg)
     surf = surface_hex.lower()
     if (
         _hex_chroma(surf) > 32
         or abs(hex_luma(surf) - bg_luma) > 48
         or abs(hex_luma(surf) - bg_luma) < 10
+        or wcag_contrast(ink, surf) < 4.5
         or surf == accent_hex.lower()
         or surf == ink
     ):
-        surf = _mix_hex(bg, ink, 0.05 if is_light else 0.08)
-        if abs(hex_luma(surf) - bg_luma) < 10:
-            surf = _mix_hex(bg, ink, 0.08 if is_light else 0.11)
+        # Prefer subtle lift toward ink when contrast holds; otherwise step away from ink
+        # (preserving >= 10 luma separation while maintaining >= 4.5:1 WCAG AA ink contrast).
+        surf_picked = None
+        for target_dir in (ink, away_hex):
+            for t in (0.05 if is_light else 0.08, 0.08, 0.11, 0.15, 0.20, 0.26):
+                cand = _mix_hex(bg, target_dir, t)
+                if (
+                    cand != bg
+                    and cand != ink
+                    and abs(hex_luma(cand) - bg_luma) >= 10
+                    and wcag_contrast(extreme_ink, cand) >= 4.5
+                ):
+                    if wcag_contrast(ink, cand) >= 4.5 or target_dir == away_hex:
+                        surf_picked = cand
+                        break
+            if surf_picked:
+                break
+        surf = surf_picked or _mix_hex(bg, away_hex, 0.14)
+
     ink = _ensure_min_contrast(ink, [bg, surf], fallback_ink, 4.5)
+    if not all(wcag_contrast(ink, b) >= 4.5 for b in (bg, surf)):
+        ink = _ensure_min_contrast(ink, [bg, surf], extreme_ink, 4.5)
 
     bord = border_hex.lower()
     if (
@@ -641,7 +678,17 @@ def _harmonize_palette(
         or bord == accent_hex.lower()
         or bord == bg
     ):
-        bord = _mix_hex(bg, ink, 0.16 if is_light else 0.22)
+        bord_picked = None
+        steps = (0.16, 0.20, 0.24, 0.28, 0.34, 0.42, 0.50) if is_light else (0.22, 0.26, 0.30, 0.36, 0.44, 0.52)
+        for target_dir in (ink, extreme_ink, away_hex):
+            for t in steps:
+                cand = _mix_hex(bg, target_dir, t)
+                if cand != bg and abs(hex_luma(cand) - bg_luma) >= 22.0 and wcag_contrast(cand, bg) >= 1.28:
+                    bord_picked = cand
+                    break
+            if bord_picked:
+                break
+        bord = bord_picked or _mix_hex(bg, extreme_ink, 0.35)
 
     muted = muted_hex.lower()
     if (
@@ -651,6 +698,8 @@ def _harmonize_palette(
     ):
         base_muted = _mix_hex(bg, ink, 0.58)
         muted = _ensure_min_contrast(base_muted, [bg, surf], ink, 4.5)
+        if not all(wcag_contrast(muted, b) >= 4.5 for b in (bg, surf)):
+            muted = _ensure_min_contrast(muted, [bg, surf], extreme_ink, 4.5)
 
     acc = accent_hex.lower()
     if avoid_garish_accent and _is_neon_purple_or_garish_yellow(acc):
@@ -939,7 +988,6 @@ def _sanitize_font_stack(
             return v_defaults["mono"]
         if any(k in low for k in ("serif", "garamond", "baskerville", "georgia", "playfair", "caslon", "bodoni", "fraunces")):
             return v_defaults["display"] if (role == "display" and _is_serif_stack(v_defaults["display"])) else KNOWN_FONT_FALLBACKS["newsreader"]
-        return v_defaults.get(role, v_defaults["body"])
 
     return v_defaults.get(role, v_defaults["body"])
 
@@ -1505,6 +1553,8 @@ def parse_user_brief(
 ) -> BriefIntent:
     """Word-boundary + negation-aware intent decomposition with 4-tier motion & motion_engine selection."""
     single_line = re.sub(r"\s+", " ", (brief or "")).strip()
+    if not single_line:
+        raise ValueError("User brief must not be empty.")
     cleaned = _NEGATION_RE.sub(" ", single_line)
     low_line = single_line.lower()
 
@@ -1584,6 +1634,11 @@ def parse_user_brief(
         if me not in VALID_MOTION_ENGINES:
             raise ValueError(f"Unsupported motion_engine {motion_engine_override!r}. Choose from: {', '.join(VALID_MOTION_ENGINES)}")
         motion_engine = me
+        if motion_engine == "css-minimal":
+            motion_tier = "none"
+            motion_level = "minimal"
+            if hero_style == "choreographed-motion-hero":
+                hero_style = "editorial-product-hero" if ("ecommerce" in verticals) else "editorial-architectural-hero"
     elif motion_tier == "none":
         motion_engine = "css-minimal"
     elif re.search(r"\bgsap\b|\bscrolltrigger\b", low_line) and not re.search(r"\bframer\b|motion/react", low_line):
@@ -1804,10 +1859,13 @@ def select_matching_playbooks(
                     continue
                 principles.append(cleaned_h)
         recipe_map = PLAYBOOK_PATTERN_RECIPES.get(fname, {})
-        recipes = recipe_map.get(primary_v) or next(
-            (recipe_map[v] for v in intent.verticals if v in recipe_map),
-            recipe_map.get("default") or [],
-        )
+        if fname == "motion-and-hero-choreography.md" and ("framer" not in intent.motion_engine or intent.motion_tier == "none"):
+            recipes = recipe_map.get("non_framer") or recipe_map.get("default") or []
+        else:
+            recipes = recipe_map.get(primary_v) or next(
+                (recipe_map[v] for v in intent.verticals if v in recipe_map),
+                recipe_map.get("default") or [],
+            )
         return {
             "file": fname,
             "rel_path": f"wiki/playbooks/{fname}",
@@ -1955,10 +2013,12 @@ def _sanitize_brand_leaks(text: str, refs: List[Dict[str, Any]], user_brief: str
 
 def _build_default_routes(intent: BriefIntent) -> List[Tuple[str, str]]:
     vset = set(intent.verticals)
+    uses_framer = "framer" in intent.motion_engine and intent.motion_tier != "none"
     if vset & {"ecommerce", "fashion"}:
+        chips = "`layoutId` material/category chips" if uses_framer else "animated material/category filter chips"
         return [
             ("/", "Atelier Product Hero, Featured Edition Showcase & Materiality Story"),
-            ("/collection", "Filterable Catalog (`layoutId` material/category chips, strict `3:4` hover-swap cards)"),
+            ("/collection", f"Filterable Catalog ({chips}, strict `3:4` hover-swap cards)"),
             ("/collection/[slug]", "Product Detail Page (PDP) with Plate Gallery, Craft Specs & Sticky Add-to-Bag Bar"),
             ("/studio", "Materiality Process, Kiln/Atelier Craftsmanship & Direct Inquiry"),
         ]
@@ -1970,9 +2030,10 @@ def _build_default_routes(intent: BriefIntent) -> List[Tuple[str, str]]:
             ("/practice", "Studio Ethos, Research Lab, Coordinates & Commission Inquiries"),
         ]
     if vset & {"ai-tech"}:
+        tabs = "`layoutId` Tabs" if uses_framer else "Interactive Spec Tabs"
         return [
             ("/", "Spatial WebGL/Canvas System Hero, Telemetry HUD & Subsystem Capabilities"),
-            ("/systems", "Interactive Hardware/Autonomy Spec Matrix, `layoutId` Tabs & Latency Benchmarks"),
+            ("/systems", f"Interactive Hardware/Autonomy Spec Matrix, {tabs} & Latency Benchmarks"),
             ("/deployments", "Field Deployments, Operational Metrics & Architecture Diagrams"),
             ("/company", "Engineering Manifesto, Leadership & Enterprise Briefing Request"),
         ]
@@ -1990,9 +2051,10 @@ def _build_default_routes(intent: BriefIntent) -> List[Tuple[str, str]]:
             ("/series/[slug]", "Full-Height Editorial Plate Sequence, Film/Lens Credits & Next-Series Rail"),
             ("/about", "Biography, Exhibitions, Selected Press & Representation"),
         ]
+    pills = "`layoutId` Discipline Pills" if uses_framer else "Discipline Filter Pills"
     return [
         ("/", "Choreographed Kinetic Hero, Asymmetric Selected Work & Studio Manifesto"),
-        ("/work", "Filterable Case Study Index (`layoutId` Discipline Pills) & `55vw` Quick-Inspect Drawer"),
+        ("/work", f"Filterable Case Study Index ({pills}) & `55vw` Quick-Inspect Drawer"),
         ("/work/[slug]", "Immersive Case Study Detail with Outcomes, Aspect-Locked Reels & Next-Project Rail"),
         ("/about", "Studio Ethos, Capabilities Ledger, Team & Direct Inquiry"),
     ]
@@ -2002,30 +2064,37 @@ def _build_signature_centerpiece(intent: BriefIntent) -> Tuple[str, str]:
     """Generate an original, brief-specific Signature Interactive Centerpiece + authentic domain data schema."""
     primary_v = intent.verticals[0] if intent.verticals else "design-studio"
     low = intent.raw_brief.lower()
+    uses_framer = "framer" in intent.motion_engine and intent.motion_tier != "none"
 
     if primary_v == "architecture" or intent.layout_archetype == "tectonic-architectural-grid":
+        morph = 'shared `layoutId` / `<AnimatePresence mode="wait">`' if uses_framer else "crisp state crossfade transitions"
         return (
-            "**Dual-Mode Elevation Archive (`[Elevation Grid]` ↔ `[Tabular Spec Index]`)**: An interactive toggle morphing smoothly via shared `layoutId` / `<AnimatePresence mode=\"wait\">` between full-bleed elevation plates and a sortable monospace specification table (`Code`, `Project`, `Location`, `Typology`, `Area m²`, `Year`, `Lifecycle Status`), paired with a scroll-scrubbed section-elevation progress bar.",
+            f"**Dual-Mode Elevation Archive (`[Elevation Grid]` ↔ `[Tabular Spec Index]`)**: An interactive toggle morphing smoothly via {morph} between full-bleed elevation plates and a sortable monospace specification table (`Code`, `Project`, `Location`, `Typology`, `Area m²`, `Year`, `Lifecycle Status`), paired with a scroll-scrubbed section-elevation progress bar.",
             "Include realistic architectural metadata per entry: Project Code (`ARC-2025-04`), City & Coordinates (`47.3769° N, 8.5417° E`), Floor Area (`420 m²`), Structural Materiality (`Board-formed concrete, Douglas fir`), and Lifecycle Status (`Delivered` / `In Construction` / `Competition` / `R&D`).",
         )
     if primary_v in ("ecommerce", "fashion") or intent.layout_archetype == "luxury-atelier-commerce":
         if any(k in low for k in ("ceramics", "stoneware", "pottery", "clay")):
+            pills = "shared-element `layoutId` pills" if uses_framer else "active-state filter pills"
+            drawer = "(`<AnimatePresence>` / native `<dialog>`)" if uses_framer else "(native `<dialog>` / accessible drawer)"
             return (
-                "**Interactive Clay & Glaze Edition Explorer + Slide-Over Atelier Bag**: Visitors switch live glaze finishes (e.g., *Raw Ash*, *Iron Oxide*, *Bone Matte*) and form filters using shared-element `layoutId` pills, inspect `3:4` tactile vessel plates with calm optical hover zoom, and open a scroll-locked animated bag drawer (`<AnimatePresence>` / native `<dialog>`) with live edition quantity & subtotal updates.",
+                f"**Interactive Clay & Glaze Edition Explorer + Slide-Over Atelier Bag**: Visitors switch live glaze finishes (e.g., *Raw Ash*, *Iron Oxide*, *Bone Matte*) and form filters using {pills}, inspect `3:4` tactile vessel plates with calm optical hover zoom, and open a scroll-locked animated bag drawer {drawer} with live edition quantity & subtotal updates.",
                 "Include authentic craft specifications per vessel: Edition Batch (`Batch 014 · 24 pcs`), Clay Body (`Speckled Stoneware`), Firing Temperature (`1,260°C Reduction`), Dimensions (`Ø 145mm × H 210mm`), Weight (`680g`), and Price.",
             )
+        pills = "Synchronized `layoutId` category/material filter pills" if uses_framer else "Synchronized category/material filter pills"
         return (
-            "**Interactive Materiality Filter & Quick-Inspect Slide-Over Bag**: Synchronized `layoutId` category/material filter pills, strict `3:4` product cards with secondary-angle hover crossfades, variant selector, and an accessible slide-over bag drawer with live subtotal math and `Escape` close.",
+            f"**Interactive Materiality Filter & Quick-Inspect Slide-Over Bag**: {pills}, strict `3:4` product cards with secondary-angle hover crossfades, variant selector, and an accessible slide-over bag drawer with live subtotal math and `Escape` close.",
             "Include realistic product metadata: SKU/Edition code, material composition, dimensions/sizing, availability status, and transparent currency pricing.",
         )
     if intent.wants_webgl or primary_v == "ai-tech":
+        swap = '(`<AnimatePresence mode="wait">` + `layoutId` active rail)' if uses_framer else "(accessible panel crossfade + active indicator rail)"
         return (
-            "**Pointer-Reactive 3D Spatial Cockpit & Live Subsystem Telemetry Switcher**: Full-bleed `z-0` interactive WebGL/Canvas stage under a `pointer-events-none` HUD (`z-10`) with live subsystem selector controls (`[01] KINEMATICS`, `[02] PERCEPTION`, `[03] PAYLOAD`) that smoothly crossfade specs, tabular-nums latency/endurance telemetry, and camera/shader state (`<AnimatePresence mode=\"wait\">` + `layoutId` active rail).",
+            f"**Pointer-Reactive 3D Spatial Cockpit & Live Subsystem Telemetry Switcher**: Full-bleed `z-0` interactive WebGL/Canvas stage under a `pointer-events-none` HUD (`z-10`) with live subsystem selector controls (`[01] KINEMATICS`, `[02] PERCEPTION`, `[03] PAYLOAD`) that smoothly crossfade specs, tabular-nums latency/endurance telemetry, and camera/shader state {swap}.",
             "Include authentic engineering telemetry: System ID (`SYS-04`), Autonomy Loop Latency (`4.2 ms`), Payload Capacity (`18.5 kg`), Operating Endurance (`14.0 hrs`), Sensor Suite (`Solid-State LiDAR + Thermal IR`), and Deployment Readiness status.",
         )
     if primary_v == "saas":
+        tabs = "`layoutId` tab pills" if uses_framer else "interactive tab pills"
         return (
-            "**Live Interactive Product Workbench Hero & Tabbed Architecture Inspector**: Right inside the hero stage, embed a clickable, stateful mini-workbench (live pipeline/metric toggles with `layoutId` tab pills, animated tabular-nums KPI updates, and keyboard navigation) — zero static marketing screenshots.",
+            f"**Live Interactive Product Workbench Hero & Tabbed Architecture Inspector**: Right inside the hero stage, embed a clickable, stateful mini-workbench (live pipeline/metric toggles with {tabs}, animated tabular-nums KPI updates, and keyboard navigation) — zero static marketing screenshots.",
             "Include domain-authentic engineering metrics: P99 Latency (`11.4 ms`), Throughput (`48,200 req/s`), Region Mesh (`us-east · eu-central · ap-tokyo`), and real API payload snippets.",
         )
     if primary_v in ("photography", "culture-art"):
@@ -2033,8 +2102,9 @@ def _build_signature_centerpiece(intent: BriefIntent) -> Tuple[str, str]:
             "**Optical Contact-Sheet Switcher & Hover Plate Loupe**: Edge-to-edge full-bleed hero frame switcher with live monospace plate counter (`01 / 06`) and a chronological index where hovering any row previews the high-resolution plate inside a smooth spring-tracked frame.",
             "Include authentic plate metadata: Plate Code (`PL-014`), Format/Medium (`35mm Kodak Tri-X` / `Medium Format Digital`), Location, Year, and Exhibition/Commission credit.",
         )
+    pills = "`layoutId` active pill" if uses_framer else "active filter pill"
     return (
-        "**Interactive Reel/Work Index with Live Preview Stage & `55vw` Case-Study Drawer**: A kinetic discipline filter bar (`layoutId` active pill: *All*, *Identity*, *Motion*, *Digital*) paired with an asymmetric showcase where clicking any project opens an animated `55vw` slide-over inspection drawer (focus-trapped, `Escape` close) presenting outcomes, process frames, and next-project navigation without losing scroll position.",
+        f"**Interactive Reel/Work Index with Live Preview Stage & `55vw` Case-Study Drawer**: A kinetic discipline filter bar ({pills}: *All*, *Identity*, *Motion*, *Digital*) paired with an asymmetric showcase where clicking any project opens an animated `55vw` slide-over inspection drawer (focus-trapped, `Escape` close) presenting outcomes, process frames, and next-project navigation without losing scroll position.",
         "Include authentic studio project metadata: Year (`2025`), Client Sector, Deliverables (`Brand System · Motion Direction · Web`), Measurable Outcome (`+42% conversion` / `60fps WebGL launch`), and concise editorial rationale.",
     )
 
@@ -2049,6 +2119,9 @@ def _build_vertical_wireframe(
 ) -> str:
     """Build distinct Desktop (1440px) & Mobile (390px) ASCII schematics across 8 Spatial Layout Archetypes (zero truncation)."""
     arch = intent.layout_archetype
+    uses_framer = "framer" in intent.motion_engine and intent.motion_tier != "none"
+    lid_paren = " (layoutId)" if uses_framer else ""
+    lid_prefix = "layoutId " if uses_framer else "Interactive "
 
     if arch == "luxury-atelier-commerce":
         d_rows = [
@@ -2060,7 +2133,7 @@ def _build_vertical_wireframe(
             ],
             [
                 f"[18%-56%] FILTERABLE COLLECTION GRID (max-w: {container_max}, gap: {grid_gap})",
-                "          Filter Pills (layoutId) | All · Vessels · Tableware · Editions",
+                f"          Filter Pills{lid_paren} | All · Vessels · Tableware · Editions",
                 "          +--------------------+  +--------------------+  +--------------------+",
                 "          | 3:4 Plate 01       |  | 3:4 Plate 02       |  | 3:4 Plate 03       |",
                 "          | Hover Swap + Price |  | Hover Swap + Price |  | Hover Swap + Price |",
@@ -2075,7 +2148,7 @@ def _build_vertical_wireframe(
         m_rows = [
             "MOBILE (390px) — Bar + [Bag (0)]",
             "Atelier Hero (88svh, H1 + 3:4)",
-            "Scrollable Filter Chips (layoutId)",
+            f"Scrollable Filter Chips{lid_paren}",
             "1-Col 3:4 Product Stack",
             "Craft Specs + Slide-Over Bag",
             "Footer & Safe-Area Inset",
@@ -2094,7 +2167,7 @@ def _build_vertical_wireframe(
                 "          +------------------------------+  +------------------------------+",
             ],
             [
-                "[54%-82%] ARCHITECTURE & BENCHMARKS (Sticky Diagram Rail | layoutId Spec Tabs)",
+                f"[54%-82%] ARCHITECTURE & BENCHMARKS (Sticky Diagram Rail | {lid_prefix}Spec Tabs)",
                 "          Live Interactive Spec Inspector | Latency, Endurance & API Matrix",
             ],
             [f"[82%-100%] ENTERPRISE TERMINAL CTA + FOOTER (surface: {surface_hex})"],
@@ -2103,7 +2176,7 @@ def _build_vertical_wireframe(
             "MOBILE (390px) — HUD Bar + [Menu]",
             "Spatial Stage + 2D Fallback (86svh)",
             "Telemetry Cards (1-col tabular)",
-            "Collapsible Spec Tabs (layoutId)",
+            f"Collapsible Spec Tabs{lid_paren}",
             "Enterprise CTA & Footer",
         ]
     elif arch == "tectonic-architectural-grid":
@@ -2115,7 +2188,7 @@ def _build_vertical_wireframe(
             ],
             [
                 f"[20%-58%] DUAL-MODE ARCHIVE (max-w: {container_max}, gap: {grid_gap}) | [Grid] <-> [Tabular]",
-                "          Status Filters (layoutId): All · Delivered · In Progress · R&D",
+                f"          Status Filters{lid_paren}: All · Delivered · In Progress · R&D",
                 "          +-----------------------------------+  +------------------------+",
                 "          | Cols 1-7: Asymmetric Plate 01     |  | Cols 8-12: Spec Plate  |",
                 "          +-----------------------------------+  +------------------------+",
@@ -2192,7 +2265,7 @@ def _build_vertical_wireframe(
             [
                 f"[0%-22%]  SPLIT INTERACTIVE WORKBENCH HERO (92svh, bg: {bg_hex}, ink: {ink_hex})",
                 "          Cols 1-6: Masked Headline + Primary/Secondary Actions + Proof Metric",
-                "          Cols 7-12: Live Clickable Mini-Workbench (layoutId Tabs + Live KPIs)",
+                f"          Cols 7-12: Live Clickable Mini-Workbench ({lid_prefix}Tabs + Live KPIs)",
             ],
             [
                 f"[22%-56%] HAIRLINE ARCHITECTURE BENTO (max-w: {container_max}, gap: {grid_gap})",
@@ -2202,7 +2275,7 @@ def _build_vertical_wireframe(
             ],
             [
                 "[56%-84%] TABBED WORKFLOW & BENCHMARKS (Sticky Left Rail | Animated Panels)",
-                "          Keyboard-Accessible Tabs (layoutId) | Tabular-Nums Latency Table",
+                f"          Keyboard-Accessible Tabs{lid_paren} | Tabular-Nums Latency Table",
             ],
             [f"[84%-100%] TRANSPARENT ACCESS BAND + FOOTER (surface: {surface_hex})"],
         ]
@@ -2249,7 +2322,7 @@ def _build_vertical_wireframe(
             ],
             [
                 f"[20%-56%] ASYMMETRIC 7/5 & 5/7 WORK GRID (max-w: {container_max}, gap: {grid_gap})",
-                "          Discipline Filter Pills (layoutId): All · Identity · Motion · Web",
+                f"          Discipline Filter Pills{lid_paren}: All · Identity · Motion · Web",
                 "          +-----------------------------------+  +------------------------+",
                 "          | Cols 1-7: Case Study 01 (2:1)     |  | Cols 8-12: Study 02    |",
                 "          +-----------------------------------+  +------------------------+",
@@ -2263,7 +2336,7 @@ def _build_vertical_wireframe(
         m_rows = [
             "MOBILE (390px) — Bar + [Menu]",
             "Kinetic Hero (88svh, H1 + CTA + Reel)",
-            "Filter Chips (layoutId) + 1-Col Work",
+            f"Filter Chips{lid_paren} + 1-Col Work",
             "Capabilities Accordion + Sheet Drawer",
             "Inquiry CTA & Footer",
         ]
@@ -2310,9 +2383,10 @@ def _build_hero_choreography_spec(
     focus_ring: str,
     reveal_bezier: str,
     bezier_tuple: str,
-    use_tailwind: bool,
 ) -> str:
     """Build Section 5: Dynamic Hero Choreography (0ms -> 1200ms), Focal Interaction, Scroll Exit & Mobile Degradation."""
+    uses_framer = "framer" in intent.motion_engine and intent.motion_tier != "none"
+    tab_tok = "`layoutId` state tabs" if uses_framer else "interactive state tabs"
     archetype_desc = {
         "kinetic-editorial-stage": (
             f"Full-viewport (`min-height: 100svh`) asymmetric 12-column kinetic editorial stage (`bg: {bg_hex}`, `ink: {ink_hex}`): "
@@ -2339,7 +2413,7 @@ def _build_hero_choreography_spec(
         ),
         "interactive-telemetry-stage": (
             f"Split 12-column workbench hero (`min-height: 92svh`): crisp display headline, proof metric, and primary/secondary actions on columns 1–6 "
-            f"paired with a live stateful mini-workbench preview on columns 7–12 featuring clickable `layoutId` state tabs and tabular-nums metrics."
+            f"paired with a live stateful mini-workbench preview on columns 7–12 featuring clickable {tab_tok} and tabular-nums metrics."
         ),
     }[intent.hero_archetype]
 
@@ -2350,12 +2424,13 @@ def _build_hero_choreography_spec(
 - **Mobile (`390×844`) & Reduced-Motion Contract**: Stack focal media cleanly below `H1` + primary CTA (`min-height: 86svh`, `>= 44×44px` touch targets); maintain instant `opacity: 1` rendering across all devices and under `prefers-reduced-motion: reduce`."""
 
     if intent.motion_tier == "refined":
+        plate_crossfade = 'via `<AnimatePresence mode="wait">`' if uses_framer else "via CSS opacity crossfade transitions"
         beat4_refined = {
             "atelier-product-spotlight": (
                 "Calm `3:4` vessel/product plate optical reveal (`opacity: 0 -> 1`, `scale: 1.025 -> 1.0`, `0.65s`, explicit `aspect-ratio: 3 / 4` lock for `0` CLS) followed by a subtle edition/materiality spec badge settle (`Batch · Clay · Dimensions`)."
             ),
             "full-bleed-optical-frame": (
-                "Full-bleed architectural elevation plate optical settle (`opacity: 0 -> 1`, `scale: 1.02 -> 1.0`, `0.65s`) paired with the bottom monospace `01 / 06` interactive plate switcher rail (`ArrowLeft`/`ArrowRight` and click crossfades via `<AnimatePresence mode=\"wait\">`)."
+                f"Full-bleed architectural elevation plate optical settle (`opacity: 0 -> 1`, `scale: 1.02 -> 1.0`, `0.65s`) paired with the bottom monospace `01 / 06` interactive plate switcher rail (`ArrowLeft`/`ArrowRight` and click crossfades {plate_crossfade})."
             ),
             "dual-tone-split-hero": (
                 "Inverted-contrast right panel curtain settle across the `1px` center seam (`opacity: 0 -> 1`, `scale: 1.02 -> 1.0`, `0.6s`) maintaining crisp dual-tone balance."
@@ -2369,6 +2444,11 @@ def _build_hero_choreography_spec(
             if intent.hero_archetype == "full-bleed-optical-frame"
             else "Clean staggered fade-lift (`translateY(8px) -> 0`, `opacity: 0 -> 1`, `0.42s`) for primary CTA and edition/materiality metadata. Zero ambient idle bounce; micro-physics respond solely to deliberate pointer/keyboard interaction."
         )
+        rm_clause = (
+            'under `prefers-reduced-motion: reduce` (and `<MotionConfig reducedMotion="user">`)'
+            if uses_framer
+            else "under `@media (prefers-reduced-motion: reduce)`"
+        )
         return f"""- **Hero Composition (`{intent.hero_archetype}`)**: {archetype_desc}
 - **Staged Entry Choreography Timeline (`0ms → 950ms` — Refined Editorial Pace)**:
   - **`0ms–100ms` (Substrate & Hairlines)**: Instant `{bg_hex}` canvas paint (zero white flash, zero LCP-blocking preloader); crisp `1px solid {border_hex}` structural hairlines render immediately.
@@ -2377,9 +2457,10 @@ def _build_hero_choreography_spec(
   - **`280ms–780ms` (Focal Hero Stage)**: {beat4_refined}
   - **`420ms–950ms` (Primary CTA & Controls)**: {beat5_refined}
 - **Hero Scroll Transition (`0% → 18%`)**: No scroll-jacking and no heavy parallax travel; after `scrollY > 40px`, smoothly reveal the `1px` header hairline (`{border_hex}`) and update the `1px` top reading-progress bar (`{focus_ring}`).
-- **Mobile (`390×844`) & Reduced-Motion Degradation**: Cap hero to `min-height: 86svh` stacking `H1` + primary CTA above the fold with `>= 44×44px` touch targets; under `prefers-reduced-motion: reduce` (and `<MotionConfig reducedMotion="user">`), collapse all `translateY`/`scale` lifts to instant `<= 160ms` opacity fades."""
+- **Mobile (`390×844`) & Reduced-Motion Degradation**: Cap hero to `min-height: 86svh` stacking `H1` + primary CTA above the fold with `>= 44×44px` touch targets; {rm_clause}, collapse all `translateY`/`scale` lifts to instant `<= 160ms` opacity fades."""
 
     # Expressive / Cinematic Hero Choreography (0ms -> 1200ms)
+    wb_pill = "active `layoutId` tab pill" if uses_framer else "active tab pill"
     beat4_expressive = {
         "webgl-spatial-cockpit": (
             f"Full-bleed `z-0` 3D camera dolly & shader exposure ramp (`uExposure: 0 -> 1`, damped camera settle over `0.85s`, ease `{bezier_tuple}`) layered beneath `z-10` SVG corner registration reticle paths drawing in (`pathLength: 0 -> 1`)."
@@ -2394,7 +2475,7 @@ def _build_hero_choreography_spec(
             f"Edge-to-edge optical plate exposure settle (`scale: 1.05 -> 1.0`, `opacity: 0 -> 1`, `0.85s`, ease `{bezier_tuple}`) anchored by the bottom monospace `01 / 06` plate switcher rail."
         ),
         "interactive-telemetry-stage": (
-            f"Live interactive mini-workbench container settles (`translateY(16px) -> 0`, `opacity: 0 -> 1`, `0.75s`, ease `{bezier_tuple}`) with its active `layoutId` tab pill and tabular-nums KPI counters hydrating smoothly."
+            f"Live interactive mini-workbench container settles (`translateY(16px) -> 0`, `opacity: 0 -> 1`, `0.75s`, ease `{bezier_tuple}`) with its {wb_pill} and tabular-nums KPI counters hydrating smoothly."
         ),
     }.get(
         intent.hero_archetype,
@@ -2405,11 +2486,28 @@ def _build_hero_choreography_spec(
         if intent.hero_archetype == "webgl-spatial-cockpit"
         else "Staggered spring settle (`translateY(16px) -> 0`, `opacity: 0 -> 1`) for primary CTA and proof/spec strip."
     )
-    focal_interaction = (
-        "Pointer-reactive WebGL/Canvas shader or 3D camera orbit (normalized device coordinates `[-1, 1]`, damped lerp `0.08`) segregated beneath `pointer-events: none` HUD overlays, plus clickable subsystem mode switches."
-        if intent.wants_webgl
-        else "Fine-pointer magnetic CTA pull (`±8px` clamped via `useMotionValue` + `useSpring`) and subtle pointer-tracked depth shift (`±10px`) on the focal showcase frame, gated strictly on `@media (hover: hover) and (pointer: fine)`."
-    )
+    if intent.wants_webgl:
+        focal_interaction = (
+            "Pointer-reactive WebGL/Canvas shader or 3D camera orbit (normalized device coordinates `[-1, 1]`, damped lerp `0.08`) segregated beneath `pointer-events: none` HUD overlays, plus clickable subsystem mode switches."
+        )
+    elif uses_framer:
+        focal_interaction = (
+            "Fine-pointer magnetic CTA pull (`±8px` clamped via `useMotionValue` + `useSpring`) and subtle pointer-tracked depth shift (`±10px`) on the focal showcase frame, gated strictly on `@media (hover: hover) and (pointer: fine)`."
+        )
+    elif intent.motion_engine == "gsap-lenis":
+        focal_interaction = (
+            "Fine-pointer magnetic CTA pull (`±8px` clamped via `gsap.quickTo`) and subtle pointer-tracked depth shift (`±10px`) on the focal showcase frame, gated strictly on `@media (hover: hover) and (pointer: fine)`."
+        )
+    else:
+        focal_interaction = (
+            "Fine-pointer magnetic CTA pull (`±8px` via CSS custom-property transform offsets) and subtle pointer-tracked depth shift (`±10px`) on the focal showcase frame, gated strictly on `@media (hover: hover) and (pointer: fine)`."
+        )
+    if uses_framer:
+        scroll_exit_driver = 'Bind `useScroll({ target: heroRef, offset: ["start start", "end start"] })`'
+    elif intent.motion_engine == "gsap-lenis":
+        scroll_exit_driver = "Bind GSAP `ScrollTrigger` (`scrub: true` inside `gsap.matchMedia()`)"
+    else:
+        scroll_exit_driver = "Bind CSS `animation-timeline: scroll()` (behind `@supports (animation-timeline: scroll())`)"
     fallback_note = (
         " Automatically downgrade WebGL to a crisp 2D `<canvas>` or GPU-lightweight SVG/CSS poster composition on touch/low-power devices (`navigator.hardwareConcurrency <= 4` or `saveData`)."
         if intent.wants_webgl
@@ -2419,6 +2517,11 @@ def _build_hero_choreography_spec(
         "all sweeps, parallax, and Lenis scroll inertia"
         if intent.motion_engine in ("framer-lenis", "gsap-lenis")
         else ("all 3D shader/camera motion, scroll parallax, and transform sweeps" if intent.motion_engine == "r3f-framer" else "all transform sweeps and scroll-linked motion")
+    )
+    reduced_motion_wrap = (
+        f'Wrap the root app in `<MotionConfig reducedMotion="user">` + `@media (prefers-reduced-motion: reduce)` so {reduced_motion_targets} collapse to instant `<= 160ms` opacity fades with 100% content visible.'
+        if uses_framer
+        else f"Enforce `@media (prefers-reduced-motion: reduce)` (and `window.matchMedia('(prefers-reduced-motion: reduce)')` in script hooks) so {reduced_motion_targets} collapse to instant `<= 160ms` opacity fades with 100% content visible."
     )
     return f"""- **Hero Composition (`{intent.hero_archetype}`)**: {archetype_desc}
 - **Staged Entry Choreography Timeline (`0ms → 1200ms`)**:
@@ -2430,8 +2533,8 @@ def _build_hero_choreography_spec(
   - **`900ms–1200ms` (Ambient Idle → Scroll Handoff)**: Interactive hero layer engages cleanly; once `scrollY > 24px`, ambient pointer offsets yield smoothly to scroll-linked exit transforms. Record `sessionStorage` flag so repeat intra-session returns fast-forward intro choreography.
 - **Interactive Focal Stage & Scroll-Linked Hero Exit (`0% → 18%`)**:
   - **Focal Interactivity**: {focal_interaction}
-  - **Scroll Exit Physics**: Bind `useScroll({{ target: heroRef, offset: ["start start", "end start"] }})` (or ScrollTrigger) to compositor-only transforms: focal stage shifts `y: [0, 72]` and `scale: [1, 1.05]` inside `overflow: hidden`; headline container drifts `y: [0, -28]` with `opacity: [1, 0.25]`; header reveals `1px solid {border_hex}` divider after `scrollY > 40px`.
-- **Mobile (`390×844`) & Reduced-Motion Degradation**: Disable magnetic cursor and pointer parallax on coarse/touch pointers (`@media (hover: none), (pointer: coarse)`), cap hero to `min-height: 88svh` keeping `H1` + primary CTA above the fold with `>= 44×44px` touch targets.{fallback_note} Wrap the root app in `<MotionConfig reducedMotion="user">` + `@media (prefers-reduced-motion: reduce)` so {reduced_motion_targets} collapse to instant `<= 160ms` opacity fades with 100% content visible."""
+  - **Scroll Exit Physics**: {scroll_exit_driver} to compositor-only transforms: focal stage shifts `y: [0, 72]` and `scale: [1, 1.05]` inside `overflow: hidden`; headline container drifts `y: [0, -28]` with `opacity: [1, 0.25]`; header reveals `1px solid {border_hex}` divider after `scrollY > 40px`.
+- **Mobile (`390×844`) & Reduced-Motion Degradation**: Disable magnetic cursor and pointer parallax on coarse/touch pointers (`@media (hover: none), (pointer: coarse)`), cap hero to `min-height: 88svh` keeping `H1` + primary CTA above the fold with `>= 44×44px` touch targets.{fallback_note} {reduced_motion_wrap}"""
 
 
 def _build_motion_engine_spec(
@@ -2497,19 +2600,38 @@ def _build_motion_engine_spec(
 - **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
 - **Strict GPU Compositor Mandate**: Animate ONLY compositor-friendly properties (`transform`: `x`, `y`, `scale`, `rotate`; `opacity`; `clip-path`). Never animate `width`, `height`, `top`, `left`, `margin`, `padding`, or heavy `box-shadow` during scroll or hover."""
 
-    # GSAP + Lenis or CSS Scroll-Driven Animations (non-React stacks / explicit GSAP)
+    if intent.motion_engine == "css-scroll":
+        css_scroll_lines = (
+            f"  - Calm section reveals (`opacity: 0 -> 1`, `translateY(12px) -> 0`, `0.35s {reveal_bezier}`) triggered once via `animation-timeline: view()` (with `20%` `IntersectionObserver` fallback) — zero scroll-jacking and zero heavy parallax.\n"
+            f"  - Crisp `1px` reading-progress indicator (`{focus_ring}`) bound via pure CSS `animation-timeline: scroll()` behind `@supports (animation-timeline: scroll())`."
+            if intent.motion_tier == "refined"
+            else f"  - Staggered showcase & chapter reveals (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.07s`, curve `{reveal_bezier}`) driven by CSS `animation-timeline: view()` behind `@supports (animation-timeline: view())`, with a lightweight `20%` `IntersectionObserver` (`once: true`) progressive fallback.\n"
+                 f"  - Sticky left-rail chapter indicator paired with a `1px` reading-progress rule (`{focus_ring}`) driven by CSS `animation-timeline: scroll()`.\n"
+                 f"  - Subtle inner-frame media depth (`±5%` vertical travel inside `overflow: hidden` frames) via compositor-only CSS `@keyframes` bound to `animation-timeline: view()`."
+        )
+        return f"""- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct chapters using **`{motion_libs_str}`** (motion tier: `{intent.motion_tier}`, engine: `{intent.motion_engine}`).
+- **Pure CSS Scroll & Reduced-Motion Contract**:
+  - Primary reveal curve `{reveal_bezier}` (ease-out deceleration); interactive control curve `{primary_bezier}` — zero heavy JS scroll-hijacking bundle.
+  - Gate all CSS scroll-driven animations behind `@supports (animation-timeline: view())` and `@media (prefers-reduced-motion: no-preference)`, with progressive `IntersectionObserver` fallback and native View Transitions API crossfades.
+  - Enforce `@media (prefers-reduced-motion: reduce)` so every reveal settles instantly (`<= 150ms` opacity fade) with 100% content visible.
+- **Mid-Page Chapters (`18% → 82%`)**:
+{css_scroll_lines}
+- **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
+- **Strict GPU Compositor Mandate**: Animate ONLY `transform`, `opacity`, and `clip-path` — zero layout-thrashing properties (`width`, `height`, `top`, `left`)."""
+
+    # GSAP + ScrollTrigger + Lenis (non-React stacks / explicit GSAP)
     scroll_lines = (
-        f"  - Calm section reveals (`opacity: 0 -> 1`, `translateY(12px) -> 0`, `0.35s {reveal_bezier}`) triggered once at `20%` IntersectionObserver threshold — zero scroll-jacking or parallax.\n"
-        f"  - Crisp `1px` reading-progress indicator (`{focus_ring}`) bound via passive scroll progress or CSS `animation-timeline: scroll()`."
+        f"  - Calm section reveals (`opacity: 0 -> 1`, `translateY(12px) -> 0`, `0.35s {reveal_bezier}`) triggered once at `20%` viewport intersection via `ScrollTrigger` (`once: true`) — zero scroll-jacking or parallax.\n"
+        f"  - Crisp `1px` reading-progress indicator (`{focus_ring}`) bound via passive scroll progress."
         if intent.motion_tier == "refined"
-        else f"  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.07s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection via `ScrollTrigger` (`once: true`) or `animation-timeline: view()`.\n"
+        else f"  - Staggered reveal of showcase items (`opacity: 0 -> 1`, `translateY(24px) -> 0`, stagger `0.07s`, curve `{reveal_bezier}`) triggered once at `20%` viewport intersection via `ScrollTrigger` (`once: true`).\n"
              f"  - Sticky left-rail chapter indicator during the capabilities/editorial band, paired with a `1px` progress rule (`{focus_ring}`).\n"
              f"  - Subtle inner-frame media parallax (`±5%` vertical travel inside `overflow: hidden` frames) using compositor-only `transform: translate3d(...)`."
     )
     return f"""- **Scroll Architecture**: Vertical progression spanning `{vp_span}` across distinct chapters using **`{motion_libs_str}`** (motion tier: `{intent.motion_tier}`, engine: `{intent.motion_engine}`).
-- **Motion Physics Tokens**:
+- **GSAP + Lenis Motion Physics Contract**:
   - Primary reveal curve `{reveal_bezier}` (ease-out deceleration); interactive control curve `{primary_bezier}`; calibrated spring feel `{spring_name} = {spring_cfg}`.
-  - Wrap all `ScrollTrigger` / timeline animations inside `gsap.matchMedia()` checking `(prefers-reduced-motion: no-preference)` and clean up instances on route unmount.
+  - Wrap all `ScrollTrigger` / timeline animations inside `gsap.matchMedia()` checking `(prefers-reduced-motion: no-preference)`, clean up via `gsap.context()` on route unmount, and disable `Lenis` automatically under `prefers-reduced-motion: reduce` and touch devices.
 - **Mid-Page Chapters (`18% → 82%`)**:
 {scroll_lines}
 - **Footer Arrival (`82% → 100%`)**: Clean deceleration into a high-contrast closing CTA band and architectural multi-column footer (`surface: {surface_hex}`, hairline top divider `1px solid {border_hex}`).
@@ -2758,11 +2880,12 @@ def compose_master_prompt(
         else ("`aspect-[4/3]` / `aspect-[16/10]`" if use_tailwind else ("`aspect-ratio: 3 / 4` / `4 / 3`" if primary_v in ("ecommerce", "fashion") else "`aspect-ratio: 4 / 3` / `16 / 10`"))
     )
 
+    uses_framer = "framer" in intent.motion_engine and intent.motion_tier != "none"
     if intent.stack:
         stack_block = (
             f"- **Target Implementation Stack**: Build with **{intent.stack}**.\n"
             f"- **Motion Engine**: Integrate **{motion_libs_str}** with a global `prefers-reduced-motion: reduce` guard"
-            + (" and `<MotionConfig reducedMotion=\"user\">`." if "framer" in intent.motion_engine else " that disables smooth-scroll hijacking and collapses transforms to clean opacity fades.")
+            + (" and `<MotionConfig reducedMotion=\"user\">`." if uses_framer else " that disables smooth-scroll hijacking and collapses transforms to clean opacity fades.")
         )
     else:
         stack_block = (
@@ -2784,7 +2907,6 @@ def compose_master_prompt(
         focus_ring=focus_ring,
         reveal_bezier=reveal_bezier,
         bezier_tuple=bezier_tuple,
-        use_tailwind=use_tailwind,
     )
     motion_section_md = _build_motion_engine_spec(
         intent=intent,
@@ -2798,6 +2920,15 @@ def compose_master_prompt(
         motion_libs_str=motion_libs_str,
     )
 
+    default_nav_anim = (
+        f"Opening animates via `<AnimatePresence>` curtain/fade (`0.3s {reveal_bezier}`)"
+        if uses_framer
+        else (
+            "Opening toggles cleanly (`<= 160ms` opacity fade, zero slide sweep)"
+            if intent.motion_tier == "none"
+            else f"Opening animates via a crisp curtain/fade transition (`0.3s {reveal_bezier}`)"
+        )
+    )
     nav_chrome_spec = {
         "tectonic-architectural-grid": (
             f"Transparent fixed optical header (`mix-blend-mode: difference`, `color: #ffffff`) on desktop (over full-bleed plates add a subtle calibrated top gradient scrim `rgba(0,0,0,0.32) -> transparent` across the first `22%` of the hero stage for legible contrast; subpages invert crisply against `{bg_hex}`) + accessible full-screen/slide-over menu drawer on mobile (`<= 768px`). Opening animates a crisp curtain (`0.28s {reveal_bezier}`), traps focus, and closes reliably via `Escape`, close button, or backdrop click."
@@ -2810,12 +2941,12 @@ def compose_master_prompt(
         ),
     }.get(
         intent.layout_archetype,
-        f"Fixed single-row top bar (`height: 64px`) with desktop inline links + accessible mobile/slide-over menu drawer. Opening animates via `<AnimatePresence>` curtain/fade (`0.3s {reveal_bezier}`), traps focus, locks background scroll, and closes reliably via `Escape`, close button, or backdrop click.",
+        f"Fixed single-row top bar (`height: 64px`) with desktop inline links + accessible mobile/slide-over menu drawer. {default_nav_anim}, traps focus, locks background scroll, and closes reliably via `Escape`, close button, or backdrop click.",
     )
 
     interactive_controls_spec = (
         f"Implement keyboard-accessible filter pills, tabs, and view switchers (`ArrowLeft`/`ArrowRight`/`Enter`) with a shared-element `layoutId` active indicator (`{focus_ring}`) and smooth `<AnimatePresence mode=\"wait\">` panel swaps — zero jarring full-page reflows."
-        if "framer" in intent.motion_engine
+        if uses_framer
         else f"Implement keyboard-accessible filter pills and tabs (`ArrowLeft`/`ArrowRight`/`Enter`) with a crisp animated underline/pill indicator (`{focus_ring}`) and zero jarring full-page reflows."
     )
 
@@ -3114,6 +3245,15 @@ def validate_composed_prompt(
         if m_tier in ("expressive", "cinematic"):
             if "useScroll" not in fenced or "useTransform" not in fenced:
                 issues.append(f"Missing scroll-linked Framer Motion hooks (useScroll/useTransform) for tier={m_tier}")
+    else:
+        for fm_leak in ("MotionConfig", "useReducedMotion", "useMotionValue", "useScroll", "AnimatePresence", "layoutId"):
+            if fm_leak in fenced:
+                issues.append(f"Framer Motion primitive '{fm_leak}' leaked into non-Framer/static prompt (engine={m_engine}, tier={m_tier})")
+
+    if m_engine in ("css-scroll", "css-minimal") or m_tier == "none":
+        for gsap_leak in ("gsap", "scrolltrigger"):
+            if re.search(rf"\b{gsap_leak}\b", fenced, re.I) and not re.search(rf"\b{gsap_leak}\b", user_brief, re.I):
+                issues.append(f"GSAP/ScrollTrigger token '{gsap_leak}' leaked into {m_engine} prompt")
 
     if intent.get("hero_archetype") == "full-bleed-optical-frame" and m_tier != "none" and "scrim" not in low_fenced:
         issues.append("Missing top gradient scrim for mix-blend-mode: difference optical header over full-bleed plates")

@@ -429,7 +429,7 @@ class TestUIPromptComposer(unittest.TestCase):
             self.assertIn("useReducedMotion", res_next["fenced_prompt"])
             self.assertIn('y: "105%"', res_next["fenced_prompt"])
 
-            # Explicit zero-motion brief enforces css-minimal without Framer Motion boilerplate
+        # Explicit zero-motion brief enforces css-minimal without Framer Motion boilerplate
             res_zero = compose_master_prompt(
                 "Calm static design studio website, zero motion",
                 top_k=2, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
@@ -437,6 +437,99 @@ class TestUIPromptComposer(unittest.TestCase):
             self.assertTrue(res_zero["validation"]["ok"], res_zero["validation"]["issues"])
             self.assertEqual(res_zero["intent"]["motion_tier"], "none")
             self.assertEqual(res_zero["intent"]["motion_engine"], "css-minimal")
+
+            # PR Review regressions: css-minimal override clamps tier/level; css-scroll & gsap-lenis emit zero Framer/GSAP leaks
+            res_min_override = compose_master_prompt(
+                "Modern light design studio with dynamic hero",
+                motion_engine="css-minimal",
+                top_k=2, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
+            )
+            self.assertTrue(res_min_override["validation"]["ok"], res_min_override["validation"]["issues"])
+            self.assertEqual(res_min_override["intent"]["motion_tier"], "none")
+            self.assertEqual(res_min_override["intent"]["motion_level"], "minimal")
+            for bad_tok in ("MotionConfig", "useMotionValue", "useScroll", "AnimatePresence", "layoutId", "ScrollTrigger", "gsap"):
+                self.assertNotIn(bad_tok.lower(), res_min_override["fenced_prompt"].lower())
+
+            res_astro_min = compose_master_prompt(
+                "Minimal editorial light studio website in Astro",
+                top_k=2, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
+            )
+            self.assertTrue(res_astro_min["validation"]["ok"], res_astro_min["validation"]["issues"])
+            self.assertEqual(res_astro_min["intent"]["motion_engine"], "css-scroll")
+            self.assertIn("animation-timeline", res_astro_min["fenced_prompt"])
+            for bad_tok in ("MotionConfig", "useMotionValue", "useScroll", "AnimatePresence", "layoutId", "ScrollTrigger", "gsap"):
+                self.assertNotIn(bad_tok.lower(), res_astro_min["fenced_prompt"].lower())
+
+            res_gsap = compose_master_prompt(
+                "Modern light design studio with GSAP and Lenis",
+                top_k=2, db_path=db_path, wiki_targets_dir=wiki_dir, playbooks_dir=root / "none",
+            )
+            self.assertTrue(res_gsap["validation"]["ok"], res_gsap["validation"]["issues"])
+            self.assertEqual(res_gsap["intent"]["motion_engine"], "gsap-lenis")
+            self.assertIn("gsap.matchMedia()", res_gsap["fenced_prompt"])
+            self.assertIn("ScrollTrigger", res_gsap["fenced_prompt"])
+            for bad_tok in ("MotionConfig", "useMotionValue", "useScroll", "AnimatePresence", "layoutId"):
+                self.assertNotIn(bad_tok, res_gsap["fenced_prompt"])
+
+    def test_pr_review_regressions_palette_fonts_empty_brief_and_validator(self):
+        # Empty / whitespace-only brief raises ValueError
+        for empty_b in ("", "   \n\t  "):
+            with self.assertRaises(ValueError):
+                parse_user_brief(empty_b)
+
+        # Multi-family font stack falls through unknown first family to recognized fallback
+        resolved = _sanitize_font_stack("CustomUnknownBrand, 'Space Grotesk', sans-serif", role="display", vertical="design-studio")
+        self.assertIn("Space Grotesk", resolved)
+
+        # _harmonize_palette on mid-luma chromatic & neutral backgrounds passes all WCAG AA + surface/border invariants
+        for bg_hex in ("#ff2f11", "#f3670e", "#707070"):
+            with self.subTest(bg_hex=bg_hex):
+                pal = _harmonize_palette(bg_hex, "#ffffff", bg_hex, "#888888", bg_hex, "#00ff00")
+                self.assertGreaterEqual(wcag_contrast(pal["ink_hex"], pal["bg_hex"]), 4.5)
+                self.assertGreaterEqual(wcag_contrast(pal["ink_hex"], pal["surface_hex"]), 4.5)
+                self.assertGreaterEqual(wcag_contrast(pal["muted_hex"], pal["bg_hex"]), 4.5)
+                self.assertGreaterEqual(wcag_contrast(pal["muted_hex"], pal["surface_hex"]), 4.5)
+                self.assertGreaterEqual(wcag_contrast(pal["accent_hex"], pal["bg_hex"]), 3.0)
+                self.assertGreaterEqual(wcag_contrast(pal["focus_ring"], pal["bg_hex"]), 3.0)
+                self.assertGreaterEqual(abs(hex_luma(pal["surface_hex"]) - hex_luma(pal["bg_hex"])), 8.0)
+                self.assertGreaterEqual(abs(hex_luma(pal["border_hex"]) - hex_luma(pal["bg_hex"])), 18.0)
+                self.assertGreaterEqual(wcag_contrast(pal["border_hex"], pal["bg_hex"]), 1.28)
+
+        # Validator rejects leaked GSAP/Framer tokens in css-scroll and css-minimal prompts
+        fake_css_scroll = {
+            "brief": "minimal Astro studio",
+            "intent": {
+                "polarity": "light",
+                "motion_level": "minimal",
+                "motion_tier": "refined",
+                "motion_engine": "css-scroll",
+                "raw_brief": "minimal Astro studio",
+                "stack": "Astro",
+            },
+            "references": [],
+            "fenced_prompt": (
+                "## 1. Visual Persona\n"
+                "Signature Interactive Centerpiece with 0ms–950ms entry, gsap.matchMedia(), ScrollTrigger, "
+                "and <MotionConfig reducedMotion=\"user\"> with layoutId.\n"
+                ":root {\n"
+                "  --canvas-bg: #f6f4f0;\n"
+                "  --surface-elevated: #ece9e3;\n"
+                "  --ink-primary: #141413;\n"
+                "  --ink-muted: #575652;\n"
+                "  --accent-primary: #2d5a4c;\n"
+                "  --focus-ring: #2d5a4c;\n"
+                "  --hairline-border: #cfcbc2;\n"
+                "  --radius-sm: 4px;\n"
+                "  --radius-md: 8px;\n"
+                "  --container-max: 1320px;\n"
+                "}\n"
+            ),
+        }
+        val = validate_composed_prompt(fake_css_scroll)
+        self.assertFalse(val["ok"])
+        joined = "\n".join(val["issues"])
+        self.assertIn("GSAP/ScrollTrigger token", joined)
+        self.assertIn("Framer Motion primitive", joined)
 
     def test_validator_catches_all_part_a_hard_fails(self):
         fake = {

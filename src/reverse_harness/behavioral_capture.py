@@ -686,19 +686,24 @@ def refine_behavioral_block_reason(
     if not block_reason or http_status != 200:
         return block_reason
 
+    t_clean = re.sub(r"\s+", " ", (title or "")).strip()
     v_clean = re.sub(r"\s+", " ", (visible_text or "")).strip()
+    combined = f"{t_clean} {v_clean}".strip()
     vlen = int(visible_text_len) if visible_text_len is not None else len(v_clean)
     hm = hero_metrics or {}
     gray_std = float(hm.get("gray_std", 0.0))
     edge_density = float(hm.get("edge_density", 0.0))
     visually_rich = bool(hm.get("valid")) and gray_std >= 22.0 and edge_density >= 0.008
+    visually_blank = (not bool(hm.get("valid"))) or (gray_std < 8.0 and edge_density < 0.003)
 
     if block_reason.startswith("Browser/WebGPU Hardware Gate"):
-        has_explicit_gate = bool(EXPLICIT_WEBGPU_GATE_RE.search(v_clean[:500]))
+        has_explicit_gate = bool(EXPLICIT_WEBGPU_GATE_RE.search(combined[:600]))
+        if visually_blank:
+            return block_reason
         if not has_explicit_gate:
             return None
         # If rich rendered content exists and the WebGPU string isn't a top-of-page gate banner, don't block
-        if visually_rich and vlen >= 450 and not EXPLICIT_WEBGPU_GATE_RE.search(v_clean[:160]):
+        if visually_rich and vlen >= 450 and not EXPLICIT_WEBGPU_GATE_RE.search(combined[:160]):
             return None
 
     if block_reason.startswith("Headless Preloader"):
