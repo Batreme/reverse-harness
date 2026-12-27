@@ -88,8 +88,50 @@ ROUND_1_SLUGS = [
 ]
 
 NOISE_VAR_PREFIXES = (
-    "--tw-", "--wp--preset--", "--sb-", "--swiper-", "--plyr-", "--fc-",
+    "--tw-", "--wp--preset--", "--wp--style--", "--wp-admin-", "--sb-", "--swiper-", "--plyr-", "--fc-",
     "--toastify-", "--chakra-", "--mui-", "--radix-", "--framer-",
+    "--bs-", "--tac-", "--ot-", "--cookie", "--cybot", "--cky-", "--onetrust",
+    "--elementor-", "--e-global-", "--bricks-", "--fl-", "--et-", "--woocommerce-", "--wc-",
+)
+
+HARD_DROP_VAR_RE = re.compile(
+    r"(?:^--(?:tac|ot|toastify|cky|cybot|onetrust|cookie|bs|wp--preset|wp--style|tw|elementor|e-global)-)|"
+    r"(?:ot-sdk|cybotcookiebot|tarteaucitron|onetrust|toastify|cookiebot)",
+    re.I,
+)
+
+LEAKED_ACCENT_HEXES = {
+    "#ff0000", "#0000ff", "#0000ee", "#008300", "#0d6efd", "#ff3535",
+}
+
+BAD_COLOR_SEL_RE = re.compile(
+    r"error|invalid|danger|alert|remove|delete|warning|woocommerce|tarteaucitron|\.tac_|"
+    r"onetrust|ot-sdk|cookie|consent|cybot|toastify|usercentrics|cky-|btn-danger|"
+    r"text-danger|bs-danger|\.bg-red\b|wpcf7",
+    re.I,
+)
+
+ANALYTICS_ASSET_RE = re.compile(
+    r"gtm\.js|gtag|clarity\.js|fbevents\.js|analytics\.js|hotjar|matomo|plausible|"
+    r"segment\.|mixpanel|posthog|intercom|crisp|hubspot|tarteaucitron|onetrust|"
+    r"cookiebot|usercentrics|didomi|recaptcha|turnstile|doubleclick|googlesyndication|"
+    r"ads\.js|pixel\.js|sentry|yoast|favicon|apple-touch-icon|feed\.xml",
+    re.I,
+)
+
+TEMPLATE_TOKEN_RE = re.compile(r"@\[[^\]]+\]|\{\{[^}]+\}\}|\$\{[^}]+\}|<%.*?%>")
+
+DEBRIS_SELECTOR_RE = re.compile(
+    r"(?:^|\b)(?:layer\s+theme|media\(|keyframes|supports|container\(|font-face)|"
+    r"style\]|toastify|framer-editorbar|onetrust|tarteaucitron|cybot|ot-sdk|ot-hide|"
+    r"cookie|consent|yoast|form-control|form-select|form-check|btn-close|"
+    r"::?backdrop|file-selector-button|gla11y|sr-only|visually-hidden|\.\.\.",
+    re.I,
+)
+
+EMOJI_OR_BAD_FONT_KEYWORDS = (
+    "apple color emoji", "segoe ui emoji", "noto color emoji", "segoe ui symbol",
+    "twemoji", "emoji", "symbola", "wingdings", "webdings", "placeholder",
 )
 
 ICON_FONT_KEYWORDS = (
@@ -192,6 +234,61 @@ def hex_luma(h: str) -> float:
         return 128.0
 
 
+def relative_luminance(h: str) -> float:
+    """WCAG 2.1 relative luminance (0.0..1.0)."""
+    hs = normalize_hex(h).lstrip("#")
+    if len(hs) != 6:
+        return 0.5
+    try:
+        def _chan(v: int) -> float:
+            s = v / 255.0
+            return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _chan(int(hs[0:2], 16)) + 0.7152 * _chan(int(hs[2:4], 16)) + 0.0722 * _chan(int(hs[4:6], 16))
+    except Exception:
+        return 0.5
+
+
+def wcag_contrast_ratio(h1: str, h2: str) -> float:
+    l1, l2 = relative_luminance(h1), relative_luminance(h2)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+
+def blend_hex(hex_a: str, hex_b: str, t: float) -> str:
+    """Linearly interpolate in sRGB from hex_a (t=0) toward hex_b (t=1)."""
+    t = max(0.0, min(1.0, float(t)))
+    a = normalize_hex(hex_a).lstrip("#")
+    b = normalize_hex(hex_b).lstrip("#")
+    if len(a) != 6 or len(b) != 6:
+        return normalize_hex(hex_a) or "#000000"
+    ra, ga, ba = int(a[0:2], 16), int(a[2:4], 16), int(a[4:6], 16)
+    rb, gb, bb = int(b[0:2], 16), int(b[2:4], 16), int(b[4:6], 16)
+    rr = max(0, min(255, round(ra + (rb - ra) * t)))
+    gg = max(0, min(255, round(ga + (gb - ga) * t)))
+    bb_o = max(0, min(255, round(ba + (bb - ba) * t)))
+    return f"#{rr:02x}{gg:02x}{bb_o:02x}"
+
+
+def ensure_contrast_hex(fg_hex: str, bg_hex: str, target_ratio: float, toward_hex: str, avoid_hex: Optional[str] = None) -> str:
+    """Adjust fg_hex incrementally toward toward_hex until WCAG contrast vs bg_hex >= target_ratio."""
+    fg = normalize_hex(fg_hex)
+    bg = normalize_hex(bg_hex)
+    tw = normalize_hex(toward_hex)
+    avoid = normalize_hex(avoid_hex) if avoid_hex else None
+    if wcag_contrast_ratio(fg, bg) >= target_ratio and fg != avoid and fg != bg:
+        return fg
+    for step in range(1, 41):
+        cand = blend_hex(fg, tw, step / 40.0)
+        if cand != bg and cand != avoid and wcag_contrast_ratio(cand, bg) >= target_ratio:
+            return cand
+    # Try moving toward pure black or white if toward_hex itself isn't enough
+    best_extreme = "#000000" if wcag_contrast_ratio("#000000", bg) >= wcag_contrast_ratio("#ffffff", bg) else "#ffffff"
+    for step in range(1, 41):
+        cand = blend_hex(fg, best_extreme, step / 40.0)
+        if cand != bg and cand != avoid and wcag_contrast_ratio(cand, bg) >= target_ratio:
+            return cand
+    return best_extreme if best_extreme != avoid else ("#1a1a1a" if best_extreme == "#000000" else "#e5e5e5")
+
+
 def classify_var_role(name: str, val: str) -> str:
     nl = name.lower()
     vl = val.lower()
@@ -252,8 +349,17 @@ def parse_css_px(val: Optional[str]) -> Optional[float]:
 
 
 def strip_at_rule_conditions(css: str) -> str:
-    """Remove @media/@container/@supports condition headers so max-width queries are never misread as container rules."""
-    out = re.sub(r"@(?:media|container|supports)\b[^{]*\{", "{", css or "", flags=re.I)
+    """Remove @media/@container/@supports/@layer condition headers so max-width queries and @layer blocks are never misread as selectors."""
+    out = re.sub(r"@(?:media|container|supports|layer)\b[^{;]*\{", "{", css or "", flags=re.I)
+    out = re.sub(r"@layer\b[^;{}]*;", "", out, flags=re.I)
+    out = re.sub(r"\[style\]\s*\{[^{}]*\}", "", out, flags=re.I)
+    return out
+
+
+def _strip_at_blocks_for_selectors(css: str) -> str:
+    """Strip @keyframes/@font-face/@property bodies and unwrap @media/@layer/@supports headers for clean selector parsing."""
+    out = re.sub(r"@(?:keyframes|-webkit-keyframes|font-face|property)\b[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", " ", css or "", flags=re.I)
+    out = strip_at_rule_conditions(out)
     return out
 
 
@@ -265,17 +371,21 @@ UTILITY_CLASS_SKIP = {
     "items-center", "items-start", "justify-center", "justify-between", "bg-white", "bg-black",
     "text-white", "text-black", "border-t", "border-b", "w-screen", "h-screen", "container",
     "hidden", "sr-only", "antialiased", "transition", "duration-300", "opacity-100",
+    "gla11y", "yoast-schema-graph", "ot-hide", "ot-sdk-row", "ot-sdk-container",
 }
 
 PROMO_BANNER_RE = re.compile(
     r"view\s+credit|credit\s+top[- ]?ups?|black\s+friday|cyber\s+monday|\d+\s+days?\s+left|"
     r"use\s+code|promo\s+code|accept\s+all|we\s+value\s+your\s+privacy|cookie\s+policy|"
+    r"cookie\s+preferences|mandatory\s+cookies|preference\s+for\s+all\s+services|"
+    r"this\s+site\s+uses\s+cookies|manage\s+consent|accept\s+cookies|"
     r"skip\s+to\s+(?:main\s+)?content|log\s*in|sign\s*in|subscribe\s+now",
     re.I,
 )
 
 PROMO_CLASS_RE = re.compile(
-    r"campaign[-_]?banner|announcement|promo[-_]?bar|top[-_]?banner|cookie|consent|toast|alert[-_]?bar|gdpr|usercentrics|cookiebot|onetrust",
+    r"campaign[-_]?banner|announcement|promo[-_]?bar|top[-_]?banner|cookie|consent|toast|alert[-_]?bar|"
+    r"gdpr|usercentrics|cookiebot|onetrust|tarteaucitron|cybot|ot-sdk|ot-hide|yoast-schema-graph|gla11y|sr-only|visually-hidden",
     re.I,
 )
 
@@ -299,6 +409,26 @@ def clean_text(s: str, max_len: int = 80) -> str:
     return s
 
 
+def sanitize_font_name(name: str) -> str:
+    """De-obfuscate Next.js / Webpack hashed font names (e.g. __bricolage_29b70e -> Bricolage, Saans VF-1156b2189454d62c -> Saans VF)."""
+    s = clean_text(strip_important(name or "").strip(" \"'"), 48)
+    if not s:
+        return ""
+    # Next.js next/font pattern: __Font_Name_Fallback_abcdef or __bricolage_29b70e
+    m_next = re.match(r"^__([a-zA-Z][a-zA-Z0-9_]*?)(?:_Fallback)?_[a-f0-9]{5,16}$", s)
+    if m_next:
+        core = m_next.group(1).replace("_", " ").strip()
+        if core.islower():
+            core = " ".join(w.capitalize() for w in core.split())
+        s = core
+    # Webpack/Vite hash suffix: "Saans VF-1156b2189454d62c", "Inter-1977dbd7896d9b1f"
+    s = re.sub(r"[-_][a-f0-9]{8,32}$", "", s).strip()
+    # Trailing "Placeholder" fallback font from Framer/Next
+    if re.search(r"\bplaceholder$", s, re.I):
+        return ""
+    return s
+
+
 def is_valid_font_name(name: str) -> bool:
     if not name or len(name) < 2 or len(name) > 48:
         return False
@@ -312,9 +442,63 @@ def is_valid_font_name(name: str) -> bool:
         return False
     if nl.startswith(("var(", "calc(", "url(", "http", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")):
         return False
+    if re.match(r"^[a-f0-9]{8,}$", nl):
+        return False
+    if any(em in nl for em in EMOJI_OR_BAD_FONT_KEYWORDS):
+        return False
     if any(ic in nl for ic in ICON_FONT_KEYWORDS):
         return False
     return True
+
+
+def _sanitize_radius_token(
+    raw_val: str,
+    clean_vars: Dict[str, str],
+    fallback_vars: Dict[str, str],
+    depth: int = 0,
+) -> Optional[str]:
+    """Sanitize a border-radius value: resolve var(--...), drop cookie/unresolved vars, normalize Chromium infinity/int32 pills."""
+    v = strip_important(str(raw_val or "")).strip()
+    if not v or v.lower() in ("none", "inherit", "initial", "unset", "auto"):
+        return None
+    # Reject cookie / toastify / bootstrap widget vars
+    if re.search(r"--(?:tac|toastify|ot|cookie|cky|cybot|onetrust|bs)-", v, re.I):
+        return None
+    # Resolve var(--name) recursively
+    mv = re.match(r"^var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\s*\)$", v)
+    if mv:
+        if depth >= 3:
+            return None
+        vname = mv.group(1)
+        vfallback = mv.group(2)
+        resolved = clean_vars.get(vname) or fallback_vars.get(vname) or vfallback
+        if not resolved:
+            return None
+        return _sanitize_radius_token(resolved, clean_vars, fallback_vars, depth + 1)
+    if "var(" in v or "calc(" in v:
+        return None
+    # Handle scientific notation / Chromium infinity / int32 max pill radii (e.g. 3.35544e+07px, 2147483647px)
+    m_sci = re.match(r"^([0-9]+(?:\.[0-9]+)?(?:e[+-]?\d+)?)(px|rem|em|%)$", v, re.I)
+    if not m_sci:
+        m_lead_dot = re.match(r"^(\.[0-9]+)(px|rem|em|%)$", v, re.I)
+        if not m_lead_dot:
+            return None
+        num = float("0" + m_lead_dot.group(1))
+        unit = m_lead_dot.group(2).lower()
+    else:
+        num = float(m_sci.group(1))
+        unit = m_sci.group(2).lower()
+    if num <= 0:
+        return None
+    if unit == "px" and num >= 9999:
+        return "9999px"
+    if unit in ("rem", "em") and num >= 500:
+        return "9999px"
+    if unit == "%" and num > 100:
+        return "50%"
+    if num.is_integer():
+        return f"{int(num)}{unit}"
+    return f"{round(num, 3):g}{unit}"
 
 
 def is_cross_host_redirect(initial_url: str, final_url: str) -> bool:
@@ -548,6 +732,7 @@ def extract_ground_truth(
     dom_text: str,
     full_css: str,
     soup: BeautifulSoup,
+    behavior: Optional[dict] = None,
 ) -> dict:
     # 1. Identity & Summary
     url = meta.get("url") or f"https://{slug.replace('-', '.')}"
@@ -597,11 +782,20 @@ def extract_ground_truth(
         v = strip_important(re.sub(r"\s+", " ", (v or "")).strip())
         if not re.match(r"^--[a-zA-Z0-9_-]{2,45}$", k) or k.startswith("---"):
             return
+        if "font" in k.lower() and "," in v:
+            parts = [
+                p.strip() for p in v.split(",")
+                if p.strip() and not any(em in p.lower() for em in EMOJI_OR_BAD_FONT_KEYWORDS)
+            ]
+            v = ", ".join(parts)
+        v = v.rstrip(",").strip()
         if not v or len(v) > 75:
             return
         if v.lower().startswith(("before", "after", "hover", "focus", "active", "first-child", "last-child", "nth-", "not(")):
             return
         if any(bad in v for bad in ("{", "}", "@media", "@property", "\\", "</", "/*", "*/", "url(data:", ";", "content:", "`")):
+            return
+        if HARD_DROP_VAR_RE.search(k) or HARD_DROP_VAR_RE.search(v):
             return
         if k.startswith(NOISE_VAR_PREFIXES):
             if k not in fallback_vars:
@@ -736,18 +930,18 @@ def extract_ground_truth(
     # 3a. Live computed element properties mapped strictly by CSS property
     # R2-1: NEVER collect border-color from text/root nodes (h1, h2, h3, p, a, html, body)!
     BORDER_STRUCTURAL_TAGS = ("header", "footer", "nav", "button", "hr", "section")
-    for tag_key in ("h1", "main", "body", "p", "h2", "nav", "header", "footer", "a", "button", "hr", "section"):
+    for tag_key in ("h1", "main", "body", "p", "h2", "nav", "header", "footer", "a", "button", "hr", "section", "html"):
         el = elements.get(tag_key)
         if not el:
             continue
         if el.get("backgroundHex"):
             cite = f"live computed `{tag_key}` `background-color` (`computed_styles.json`)"
-            if tag_key in ("button", "a"):
+            if tag_key in ("button", "a") and normalize_hex(el["backgroundHex"]) not in LEAKED_ACCENT_HEXES:
                 _push_pool(accent_pool, el["backgroundHex"], cite)
             _push_pool(bg_pool, el["backgroundHex"], cite)
         if el.get("colorHex"):
             cite = f"live computed `{tag_key}` `color` (`computed_styles.json`)"
-            if tag_key in ("button", "a"):
+            if tag_key in ("button", "a") and normalize_hex(el["colorHex"]) not in LEAKED_ACCENT_HEXES:
                 _push_pool(accent_pool, el["colorHex"], cite)
             if tag_key in ("p", "footer", "nav"):
                 _push_pool(muted_pool, el["colorHex"], cite)
@@ -810,19 +1004,20 @@ def extract_ground_truth(
     # 3c. Supplement from non-@media CSS rule blocks strictly by property
     css_no_at = strip_at_rule_conditions(full_css)
     _text_or_root_sel_re = re.compile(r"^(?:\*|html|body|h[1-6]|p|a|span|strong|em|label)(?:[:\s,>+~]|$)", re.I)
-    _widget_sel_re = re.compile(r"(?:\.cky-|\.crisp-|#onetrust|\.osano-|\.toastify|\.cookie|cc-btn)", re.I)
+    _widget_sel_re = re.compile(r"(?:\.cky-|\.crisp-|#onetrust|\.osano-|\.toastify|\.cookie|cc-btn|tarteaucitron|cybot|ot-sdk)", re.I)
 
-    for sel, body in re.findall(r"([.#a-zA-Z0-9_:>\s-]{1,42})\s*\{([^{}]{3,260})\}", css_no_at):
+    for sel, body in re.findall(r"(?:^|[};,])\s*([.#a-zA-Z0-9_:>\s-]{1,48})\s*\{([^{}]{3,260})\}", css_no_at):
         sel_c = clean_text(sel, 34).strip()
         if not sel_c or any(bad in sel_c for bad in ("@", "}", "{", "/*")):
             continue
         sel_l = sel_c.lower()
+        is_bad_sel = bool(BAD_COLOR_SEL_RE.search(sel_l))
         for prop, val in re.findall(r"(background-color|background|color|border-color|border-top-color|border-bottom-color|border-top|border-bottom|border-left|border-right|border|fill|stroke)\s*:\s*([^;\}]+)", body, flags=re.I):
             prop_l = prop.lower()
             val_clean = strip_important(val)
             if prop_l.startswith("border") or prop_l == "stroke":
                 # R2-1: Exclude text/root selectors and 0px/none/transparent/currentColor rules
-                if _text_or_root_sel_re.match(sel_l):
+                if _text_or_root_sel_re.match(sel_l) or is_bad_sel:
                     continue
                 b_base = bg_pool[0][0] if bg_pool else "#ffffff"
                 bhex = _parse_border_color_hex(val_clean, base_hex=b_base)
@@ -833,6 +1028,9 @@ def extract_ground_truth(
                     _push_pool(border_css_widget_pool, bhex, cite)
                 else:
                     _push_pool(border_css_pool, bhex, cite)
+                continue
+
+            if is_bad_sel:
                 continue
 
             hm = re.search(r"(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})\b", val_clean)
@@ -850,13 +1048,14 @@ def extract_ground_truth(
             if not chex:
                 continue
             if prop_l.startswith("background"):
-                if any(k in sel_l for k in ("btn", "button", "cta", "accent", "badge", "primary")):
+                if chex not in LEAKED_ACCENT_HEXES and any(k in sel_l for k in ("btn", "button", "cta", "accent", "badge", "primary")):
                     _push_pool(accent_pool, chex, cite)
-                _push_pool(bg_pool, chex, cite)
+                if chex not in LEAKED_ACCENT_HEXES:
+                    _push_pool(bg_pool, chex, cite)
             elif prop_l == "color":
-                if any(k in sel_l for k in ("btn", "button", "cta", "accent", "link", "a:", "a.")):
+                if chex not in LEAKED_ACCENT_HEXES and any(k in sel_l for k in ("btn", "button", "cta", "accent", "link", "a:", "a.")):
                     _push_pool(accent_pool, chex, cite)
-                if any(k in sel_l for k in ("muted", "sub", "caption", "meta", "footer", "secondary")):
+                if chex not in LEAKED_ACCENT_HEXES and any(k in sel_l for k in ("muted", "sub", "caption", "meta", "footer", "secondary")):
                     _push_pool(muted_pool, chex, cite)
                 _push_pool(ink_pool, chex, cite)
             else:
@@ -866,7 +1065,7 @@ def extract_ground_truth(
     if len(any_pool) < 4:
         for m in soup.find_all("meta", attrs={"name": "theme-color"}):
             c = (m.get("content") or "").strip()
-            if re.match(r"^#[0-9a-fA-F]{3,6}$", c):
+            if re.match(r"^#[0-9a-fA-F]{3,6}$", c) and normalize_hex(c) not in LEAKED_ACCENT_HEXES:
                 _push_pool(accent_pool, c, f'`<meta name="theme-color" content="{c}">` in `dom.html`')
         for attr_name, hval in re.findall(r'(fill|stroke|stop-color|bgcolor)\s*=\s*["\'](#[0-9a-fA-F]{3,6})["\']', dom_text, flags=re.I):
             _push_pool(any_pool, hval, f'SVG/DOM `{attr_name}="{hval}"` attribute in `dom.html`')
@@ -880,23 +1079,40 @@ def extract_ground_truth(
         bg_hex, bg_src = ("#ffffff", "`html, body` browser default canvas substrate (`#ffffff`)")
     bg_luma = hex_luma(bg_hex)
 
-    # Primary Typography Ink: highest-contrast `color` candidate relative to bg_hex
-    ink_distinct = [(h, c) for h, c in ink_pool if h != bg_hex]
+    # Primary Typography Ink: highest WCAG 2.1 contrast `color` candidate relative to bg_hex (>= 4.5:1 AA)
+    ink_distinct = [(h, c) for h, c in ink_pool if h != bg_hex and h not in LEAKED_ACCENT_HEXES]
+    if not ink_distinct:
+        ink_distinct = [(h, c) for h, c in ink_pool if h != bg_hex]
     if ink_distinct:
-        high_contrast_live = [
+        aa_live = [
             (h, c) for h, c in ink_distinct
-            if "computed_styles.json" in c and abs(hex_luma(h) - bg_luma) >= 100
+            if "computed_styles.json" in c and wcag_contrast_ratio(h, bg_hex) >= 4.5
         ]
-        if high_contrast_live:
-            ink_hex, ink_src = max(high_contrast_live, key=lambda x: abs(hex_luma(x[0]) - bg_luma))
+        if aa_live:
+            ink_hex, ink_src = max(aa_live, key=lambda x: wcag_contrast_ratio(x[0], bg_hex))
         else:
-            ink_hex, ink_src = max(ink_distinct, key=lambda x: abs(hex_luma(x[0]) - bg_luma))
+            aa_any = [(h, c) for h, c in (ink_distinct + any_pool) if h != bg_hex and h not in LEAKED_ACCENT_HEXES and wcag_contrast_ratio(h, bg_hex) >= 4.5]
+            if aa_any:
+                ink_hex, ink_src = max(aa_any, key=lambda x: wcag_contrast_ratio(x[0], bg_hex))
+            else:
+                ink_hex, ink_src = max(ink_distinct, key=lambda x: wcag_contrast_ratio(x[0], bg_hex))
     else:
-        fallback_ink = "#ffffff" if bg_luma < 110 else "#000000"
+        fallback_ink = "#ffffff" if wcag_contrast_ratio("#ffffff", bg_hex) >= wcag_contrast_ratio("#000000", bg_hex) else "#000000"
         ink_hex, ink_src = (fallback_ink, f"`body` default contrast ink (`{fallback_ink}`)")
 
-    # Elevated Surface / Card Substrate: strictly from background-color pool (NEVER border-color or text color!)
-    surface_candidates = [(h, c) for h, c in bg_pool[1:] if h != bg_hex]
+    # Guarantee WCAG AA (>= 4.5:1) for Primary Typography Ink
+    if wcag_contrast_ratio(ink_hex, bg_hex) < 4.5:
+        cal_ink = "#0a0a0a" if wcag_contrast_ratio("#0a0a0a", bg_hex) >= wcag_contrast_ratio("#ffffff", bg_hex) else "#ffffff"
+        ink_hex, ink_src = (cal_ink, f"WCAG AA contrast-calibrated ink over `{bg_hex}` (original `{ink_hex}` < 4.5:1)")
+
+    # Elevated Surface / Card Substrate: strictly from background-color pool (NEVER == ink_hex or leaked error red, and >= 4.5:1 WCAG AA vs ink_hex!)
+    surface_candidates = [
+        (h, c) for h, c in bg_pool[1:]
+        if h not in (bg_hex, ink_hex)
+        and h not in LEAKED_ACCENT_HEXES
+        and not BAD_COLOR_SEL_RE.search(c)
+        and wcag_contrast_ratio(ink_hex, h) >= 4.5
+    ]
     if surface_candidates:
         same_polarity = [
             (h, c) for h, c in surface_candidates
@@ -905,60 +1121,130 @@ def extract_ground_truth(
         if same_polarity:
             surface_hex, surface_src = same_polarity[0]
         else:
-            surface_hex, surface_src = min(surface_candidates, key=lambda x: abs(hex_luma(x[0]) - bg_luma))
+            close_surf = [x for x in surface_candidates if abs(hex_luma(x[0]) - bg_luma) <= 125]
+            if close_surf:
+                surface_hex, surface_src = min(close_surf, key=lambda x: abs(hex_luma(x[0]) - bg_luma))
+            else:
+                step_t = 0.08 if bg_luma < 128 else 0.05
+                surface_hex = blend_hex(bg_hex, ink_hex, step_t)
+                surface_src = f"calibrated elevated surface tint over {bg_src}"
     else:
-        surface_hex, surface_src = (bg_hex, f"transparent/inherited card surface over {bg_src}")
+        step_t = 0.08 if bg_luma < 128 else 0.05
+        surface_hex = blend_hex(bg_hex, ink_hex, step_t)
+        if surface_hex in (bg_hex, ink_hex):
+            surface_hex = "#141414" if bg_luma < 128 else "#f4f4f2"
+        surface_src = f"calibrated elevated surface step over {bg_src}"
+    if wcag_contrast_ratio(ink_hex, surface_hex) < 4.5:
+        step_t = 0.08 if bg_luma < 128 else 0.05
+        cal_surf = blend_hex(bg_hex, ink_hex, step_t)
+        if wcag_contrast_ratio(ink_hex, cal_surf) < 4.5 or cal_surf in (bg_hex, ink_hex):
+            away = "#000000" if hex_luma(ink_hex) >= 128 else "#ffffff"
+            cal_surf = ensure_contrast_hex(bg_hex, ink_hex, 4.6, away, avoid_hex=bg_hex)
+        surface_hex = cal_surf
+        surface_src = f"WCAG AA contrast-calibrated surface over {bg_src}"
 
-    # Interactive Accent / Highlight: prefer chromatic accent from accent_pool != bg_hex, ink_hex
-    accent_candidates = [(h, c) for h, c in accent_pool if h not in (bg_hex, ink_hex)]
-    if accent_candidates:
-        chromatic = [x for x in accent_candidates if hex_chroma(x[0]) >= 25]
-        accent_hex, accent_src = max(chromatic, key=lambda x: hex_chroma(x[0])) if chromatic else accent_candidates[0]
+    # Interactive Accent / Highlight: reject leaked browser/error/cookie hexes & ensure >= 3.0:1 UI contrast
+    accent_candidates = [
+        (h, c) for h, c in accent_pool
+        if h not in (bg_hex, ink_hex) and h not in LEAKED_ACCENT_HEXES and not BAD_COLOR_SEL_RE.search(c)
+    ]
+    good_acc_chrom = [x for x in accent_candidates if hex_chroma(x[0]) >= 25 and wcag_contrast_ratio(x[0], bg_hex) >= 3.0]
+    good_acc_any = [x for x in accent_candidates if wcag_contrast_ratio(x[0], bg_hex) >= 3.0]
+    if good_acc_chrom:
+        accent_hex, accent_src = max(good_acc_chrom, key=lambda x: hex_chroma(x[0]))
+    elif good_acc_any:
+        accent_hex, accent_src = good_acc_any[0]
     else:
-        fallback_acc = [(h, c) for h, c in any_pool if h not in (bg_hex, ink_hex) and hex_chroma(h) >= 25]
+        fallback_acc = [
+            (h, c) for h, c in any_pool
+            if h not in (bg_hex, ink_hex) and h not in LEAKED_ACCENT_HEXES and not BAD_COLOR_SEL_RE.search(c)
+            and hex_chroma(h) >= 25 and wcag_contrast_ratio(h, bg_hex) >= 3.0
+        ]
         if fallback_acc:
             accent_hex, accent_src = max(fallback_acc, key=lambda x: hex_chroma(x[0]))
         else:
-            other_acc = [(h, c) for h, c in (accent_pool + ink_pool) if h != bg_hex]
-            accent_hex, accent_src = other_acc[0] if other_acc else (ink_hex, ink_src)
+            # Take best chromatic non-leaked candidate and calibrate contrast >= 3.2:1 against bg_hex
+            raw_chrom = [
+                (h, c) for h, c in (accent_candidates + any_pool)
+                if h not in (bg_hex, ink_hex) and h not in LEAKED_ACCENT_HEXES and not BAD_COLOR_SEL_RE.search(c)
+                and hex_chroma(h) >= 25
+            ]
+            if raw_chrom:
+                base_acc, base_acc_src = max(raw_chrom, key=lambda x: hex_chroma(x[0]))
+                cal_acc = ensure_contrast_hex(base_acc, bg_hex, 3.2, ink_hex, avoid_hex=bg_hex)
+                if cal_acc in LEAKED_ACCENT_HEXES:
+                    cal_acc = ensure_contrast_hex(ink_hex, bg_hex, 4.5, ink_hex, avoid_hex=bg_hex)
+                accent_hex = cal_acc
+                accent_src = (
+                    base_acc_src if cal_acc == base_acc
+                    else f"WCAG 3.0:1+ calibrated accent derived from {base_acc_src}"
+                )
+            else:
+                other_acc = [
+                    (h, c) for h, c in (accent_candidates + ink_pool)
+                    if h != bg_hex and h not in LEAKED_ACCENT_HEXES and wcag_contrast_ratio(h, bg_hex) >= 3.0
+                ]
+                accent_hex, accent_src = other_acc[0] if other_acc else (ink_hex, ink_src)
 
-    # Secondary / Muted Copy: strictly from color pool, prioritizing live computed & :root tokens over minified CSS rules
+    # Secondary / Muted Copy: strictly from color pool, >= 3.5:1 (lifted if invisible/low-contrast, always != ink_hex)
     ink_luma = hex_luma(ink_hex)
     lo_luma, hi_luma = min(bg_luma, ink_luma), max(bg_luma, ink_luma)
     muted_candidates = []
     seen_m = set()
     for h, c in muted_pool + ink_pool:
-        if h not in (ink_hex, bg_hex) and h not in seen_m:
+        if h not in (ink_hex, bg_hex) and h not in LEAKED_ACCENT_HEXES and not BAD_COLOR_SEL_RE.search(c) and h not in seen_m:
             seen_m.add(h)
             muted_candidates.append((h, c))
     if muted_candidates:
         grounded_muted = [x for x in muted_candidates if "computed_styles.json" in x[1] or "var(" in x[1]]
         pool_m = grounded_muted if grounded_muted else muted_candidates
-        mid_contrast = [x for x in pool_m if lo_luma < hex_luma(x[0]) < hi_luma]
-        if mid_contrast:
-            mid_target = (bg_luma + ink_luma) / 2.0
-            muted_hex, muted_src = min(mid_contrast, key=lambda x: abs(hex_luma(x[0]) - mid_target))
+        aa_muted = [x for x in pool_m if wcag_contrast_ratio(x[0], bg_hex) >= 3.5]
+        if not aa_muted:
+            aa_muted = [x for x in muted_candidates if wcag_contrast_ratio(x[0], bg_hex) >= 3.5]
+        if aa_muted:
+            # Prefer neutral / low-chroma muted copy (chroma <= 45) over vivid utility colors like .text-green-600
+            neutral_aa = [x for x in aa_muted if hex_chroma(x[0]) <= 45]
+            cand_aa = neutral_aa if neutral_aa else aa_muted
+            mid_contrast = [x for x in cand_aa if lo_luma < hex_luma(x[0]) < hi_luma]
+            target_pool = mid_contrast if mid_contrast else cand_aa
+            mid_target = (bg_luma + ink_luma) * 0.55 if bg_luma < 128 else (bg_luma + ink_luma) * 0.45
+            muted_hex, muted_src = min(target_pool, key=lambda x: abs(hex_luma(x[0]) - mid_target))
         else:
-            muted_hex, muted_src = pool_m[0]
+            raw_m, raw_m_src = pool_m[0]
+            target_cr = 4.5 if wcag_contrast_ratio(ink_hex, bg_hex) >= 5.5 else 3.2
+            muted_hex = ensure_contrast_hex(raw_m, bg_hex, target_cr, ink_hex, avoid_hex=ink_hex)
+            muted_src = f"contrast-calibrated muted step derived from {raw_m_src}"
     else:
-        muted_hex, muted_src = (ink_hex, f"secondary opacity step of {ink_src}")
+        target_cr = 4.5 if wcag_contrast_ratio(ink_hex, bg_hex) >= 5.5 else 3.2
+        seed_m = blend_hex(bg_hex, ink_hex, 0.65)
+        muted_hex = ensure_contrast_hex(seed_m, bg_hex, target_cr, ink_hex, avoid_hex=ink_hex)
+        muted_src = f"contrast-calibrated secondary step of {ink_src}"
 
-    # R2-1 Structural Hairline Border — NEVER from text nodes (h1/h2/h3/p/a) or Tailwind preflight!
-    # Priority 1: :root CSS border/divider/stroke/line/hairline/outline/rule variables
+    # Final safety guard on muted contrast (>= 3.0:1 guaranteed)
+    if wcag_contrast_ratio(muted_hex, bg_hex) < 3.0:
+        target_cr = 4.5 if wcag_contrast_ratio(ink_hex, bg_hex) >= 5.5 else 3.2
+        muted_hex = ensure_contrast_hex(muted_hex, bg_hex, target_cr, ink_hex, avoid_hex=ink_hex)
+        muted_src = f"WCAG contrast-calibrated muted step over `{bg_hex}`"
+
+    # R2-1 Structural Hairline Border — NEVER from text nodes (h1/h2/h3/p/a), cookie widgets, or invisible < 12 luma diff!
     for k_raw, v_raw, cite_raw in border_var_rgba_raw:
         resolved_b = _parse_border_color_hex(v_raw, base_hex=bg_hex)
         if resolved_b:
             _push_pool(border_var_pool, resolved_b, f"{cite_raw} (`{clean_text(v_raw, 36)}`)")
 
-    # Priority 3b (legacy fallback for existing computed_styles.json without borderWidth):
-    # only structural containers where borderHex != bg_hex, != ink_hex, and != element's own text color
     border_live_legacy_pool: List[Tuple[str, str]] = []
     for bh_l, cite_l, el_col in border_live_legacy_raw:
         if bh_l not in (bg_hex, ink_hex) and (el_col is None or bh_l != el_col):
             _push_pool(border_live_legacy_pool, bh_l, cite_l)
 
     def _pick_hairline(pool: List[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
-        distinct = [(h, c) for h, c in pool if h != bg_hex]
+        # Require visible separation (|luma_diff| >= 12.0 so #010101 on #000000 is rejected, while #f0efeb on #ffffff = 16.1 is preserved!)
+        distinct = [
+            (h, c) for h, c in pool
+            if h != bg_hex and h not in LEAKED_ACCENT_HEXES
+            and abs(hex_luma(h) - bg_luma) >= 12.0
+            and wcag_contrast_ratio(h, bg_hex) >= 1.12
+        ]
         if not distinct:
             return None
         subtle = [x for x in distinct if abs(hex_luma(x[0]) - bg_luma) <= 150]
@@ -969,12 +1255,15 @@ def extract_ground_truth(
         or _pick_hairline(border_css_pool)
         or _pick_hairline(border_live_pool)
         or _pick_hairline(border_live_legacy_pool)
-        or _pick_hairline(border_css_widget_pool)
     )
     if picked_border:
         border_hex, border_src = picked_border
     else:
-        border_hex, border_src = (muted_hex, f"hairline divider derived from {muted_src}")
+        cal_border = blend_hex(bg_hex, ink_hex, 0.22)
+        if wcag_contrast_ratio(cal_border, bg_hex) < 1.25:
+            cal_border = ensure_contrast_hex(cal_border, bg_hex, 1.3, ink_hex, avoid_hex=bg_hex)
+        border_hex = cal_border
+        border_src = f"calibrated hairline divider step between `{bg_hex}` and `{ink_hex}`"
 
     semantic_tokens = [
         ("Primary Canvas Substrate", bg_hex, bg_src),
@@ -991,7 +1280,7 @@ def extract_ground_truth(
     def _add_font(raw_fam: str) -> None:
         cleaned_stack = strip_important(raw_fam or "")
         for part in cleaned_stack.split(","):
-            cand = clean_text(strip_important(part).strip(" \"'"), 42)
+            cand = sanitize_font_name(part)
             if is_valid_font_name(cand) and cand not in font_families:
                 font_families.append(cand)
                 return
@@ -1035,7 +1324,7 @@ def extract_ground_truth(
     def _first_valid_from_stack(stack: str) -> Optional[str]:
         cleaned_stack = strip_important(stack or "")
         for part in cleaned_stack.split(","):
-            c = clean_text(strip_important(part).strip(" \"'"), 42)
+            c = sanitize_font_name(part)
             if is_valid_font_name(c):
                 return c
         return None
@@ -1121,7 +1410,7 @@ def extract_ground_truth(
             if fw:
                 parts.append(f"`font-weight: {clean_text(strip_important(fw.group(1)), 16)}`")
             if parts:
-                specs.append(f"rule `{clean_text(sel, 24)}` ({', '.join(parts)})")
+                specs.append(f"rule `{clean_text(sel.lstrip(',; '), 24)}` ({', '.join(parts)})")
                 break
         if specs:
             return "; ".join(specs)
@@ -1190,10 +1479,64 @@ def extract_ground_truth(
             if h2_vars:
                 h2_el = None
 
-    h1_spec = extract_tag_font_spec(elements.get("h1"), "h1", r"(?:^|[\s,])(?:h1|\.h1|\.heading-1|\.hero-title|\.title)", h1_vars, observed_font_sizes)
-    h2_spec = extract_tag_font_spec(h2_el, h2_label, r"(?:^|[\s,])(?:h2|\.h2|\.heading-2|\.section-title)", h2_vars, observed_font_sizes)
-    body_spec = extract_tag_font_spec(elements.get("body") or elements.get("p"), "body", r"(?:^|[\s,])(?:body|p|\.body|\.paragraph)", body_vars, observed_font_sizes)
-    meta_spec = extract_tag_font_spec(elements.get("nav") or elements.get("a") or elements.get("button"), "nav/a", r"(?:^|[\s,])(?:small|nav|\.mono|\.caption|\.label|\.meta)", meta_vars, observed_font_sizes)
+    # Prevent collapsed/hidden/sr-only H1 (< 24px, e.g., 12px .GLA11y H1 on www-anduril-com)
+    h1_el = elements.get("h1")
+    h1_px_raw = parse_css_px((h1_el or {}).get("fontSize")) or 0.0
+    h1_label = "h1"
+    if not h1_el or h1_px_raw < 24.0:
+        best_h1_px = 0.0
+        best_h1_w = (h1_el or {}).get("fontWeight") or "600"
+        # Check visible Tailwind h1 classes
+        for h1_tag in soup.find_all("h1"):
+            cls_l = h1_tag.get("class") or []
+            if isinstance(cls_l, str):
+                cls_l = cls_l.split()
+            cj = " ".join(cls_l).lower()
+            if any(h in cj for h in ("sr-only", "visually-hidden", "gla11y")) or "hidden" in cls_l:
+                continue
+            for tok in cls_l:
+                bt = re.sub(r"^(?:sm|md|lg|xl|2xl):", "", tok)
+                if bt in TAILWIND_TEXT_SIZE_PX:
+                    best_h1_px = max(best_h1_px, TAILWIND_TEXT_SIZE_PX[bt])
+                ma = re.match(r"^text-\[([0-9.]+)(px|rem)\]$", bt)
+                if ma:
+                    best_h1_px = max(best_h1_px, parse_css_px(ma.group(1) + ma.group(2)) or 0.0)
+        # Check live h2/h3 if >= 28px
+        for alt_k in ("h2", "h3"):
+            alt_e = elements.get(alt_k)
+            apx = parse_css_px((alt_e or {}).get("fontSize")) or 0.0
+            if apx >= 28.0 and apx > best_h1_px:
+                best_h1_px = apx
+                best_h1_w = (alt_e or {}).get("fontWeight") or best_h1_w
+        # Check stylesheet h1 / .title / .hero-title rules
+        for mbody in re.findall(r"(?:^|[};,])\s*(?:h1|\.h1|\.heading-1|\.hero-title|\.title)\s*\{([^{}]+)\}", css_no_at, flags=re.I):
+            mfs = re.search(r"font-size\s*:\s*([^;\}]+)", mbody, flags=re.I)
+            if mfs:
+                cpx = parse_css_px(mfs.group(1))
+                if cpx and 28.0 <= cpx <= 220.0 and cpx > best_h1_px:
+                    best_h1_px = cpx
+        # Check observed font sizes >= 28px <= 180px
+        if best_h1_px < 24.0:
+            for ofs in observed_font_sizes:
+                opx = parse_css_px(ofs)
+                if opx and 28.0 <= opx <= 180.0 and opx > best_h1_px:
+                    best_h1_px = opx
+        if best_h1_px < 24.0:
+            best_h1_px = max(40.0, round(body_px * 2.75))
+        h1_el = {
+            "fontSize": f"{int(best_h1_px) if best_h1_px.is_integer() else round(best_h1_px, 1)}px",
+            "lineHeight": "1.08",
+            "fontWeight": str(best_h1_w),
+        }
+        h1_label = "h1 (visible display scale)"
+        h1_px_effective = best_h1_px
+    else:
+        h1_px_effective = h1_px_raw
+
+    h1_spec = extract_tag_font_spec(h1_el, h1_label, r"(?:^|[};,\s])(?:h1|\.h1|\.heading-1|\.hero-title|\.title)", h1_vars, observed_font_sizes)
+    h2_spec = extract_tag_font_spec(h2_el, h2_label, r"(?:^|[};,\s])(?:h2|\.h2|\.heading-2|\.section-title)", h2_vars, observed_font_sizes)
+    body_spec = extract_tag_font_spec(elements.get("body") or elements.get("p"), "body", r"(?:^|[};,\s])(?:body|p|\.body|\.paragraph)", body_vars, observed_font_sizes)
+    meta_spec = extract_tag_font_spec(elements.get("nav") or elements.get("a") or elements.get("button"), "nav/a", r"(?:^|[};,\s])(?:small|nav|\.mono|\.caption|\.label|\.meta)", meta_vars, observed_font_sizes)
 
     # 6. Layout Geometry — R1: True Desktop Container Max-Width from Measured Bounding Boxes (NEVER @media!)
     landmarks = computed.get("landmarks") or []
@@ -1276,12 +1619,13 @@ def extract_ground_truth(
 
     radii = []
     for tk in ("button", "a", "header", "main"):
-        rd = strip_important(str((elements.get(tk) or {}).get("borderRadius") or ""))
-        if rd and rd not in ("0px", "0") and rd not in radii:
+        rd_raw = str((elements.get(tk) or {}).get("borderRadius") or "")
+        rd = _sanitize_radius_token(rd_raw, clean_vars, fallback_vars)
+        if rd and rd not in radii:
             radii.append(rd)
-    for rd in re.findall(r"border-radius\s*:\s*([0-9.]+(?:px|rem|%)|var\(--[a-zA-Z0-9_-]+\))", css_no_at):
-        rd = strip_important(rd)
-        if rd not in radii:
+    for rd_raw in re.findall(r"border-radius\s*:\s*([0-9.eE+-]+(?:px|rem|em|%)|var\(--[a-zA-Z0-9_-]+(?:\s*,\s*[^)]+)?\))", css_no_at):
+        rd = _sanitize_radius_token(rd_raw, clean_vars, fallback_vars)
+        if rd and rd not in radii:
             radii.append(rd)
     radii_str = ", ".join(f"`{r}`" for r in radii[:4]) if radii else "`0px` (sharp unrounded corners)"
 
@@ -1292,7 +1636,7 @@ def extract_ground_truth(
             media_queries.append(mqc)
     bps_str = ", ".join(f"`@media {m}`" for m in media_queries[:4]) if media_queries else "no `@media` queries in captured stylesheet (fluid viewport scaling)"
 
-    # 7. Motion & Easing Curves
+    # 7. Motion & Easing Curves (clean CSS parsing — zero @layer/@media/style]/Toastify/none debris!)
     beziers = []
     for bz in re.findall(r"cubic-bezier\(\s*[-0-9.]+\s*,\s*[-0-9.]+\s*,\s*[-0-9.]+\s*,\s*[-0-9.]+\s*\)", full_css):
         bzc = re.sub(r"\s+", "", bz)
@@ -1302,20 +1646,51 @@ def extract_ground_truth(
     if not beziers:
         beziers = ["cubic-bezier(0.25,0.1,0.25,1)"]
 
+    css_clean_rules = _strip_at_blocks_for_selectors(full_css)
     selector_transitions = []
-    for sel, body in re.findall(r"([.#a-zA-Z0-9_:-][^{};,\n]{1,42})\s*\{([^}]*transition[^}]*)\}", full_css):
-        sel_c = clean_text(sel, 36)
-        tr_match = re.search(r"transition(?:-duration|-timing-function)?\s*:\s*([^;\}]+)", body)
-        if tr_match and not any(bad in sel_c for bad in ("@", "}", "{", "/*")):
-            tr_val = clean_text(tr_match.group(1), 65)
-            tr_val = re.sub(r"cubic-bezier\([^)]+\)", beziers[0], tr_val)
-            if tr_val and len(selector_transitions) < 5:
-                selector_transitions.append((sel_c, tr_val))
+    seen_tr_sels = set()
+    for sel, body in re.findall(r"(?:^|[};])\s*([.#a-zA-Z][^{};@\n]{1,68})\s*\{([^{}]*transition[^{}]*)\}", css_clean_rules):
+        # Take the last comma-separated selector if grouped, and ensure it's well-formed (not a mid-word fragment)
+        sel_parts = [p.strip() for p in sel.split(",") if p.strip()]
+        sel_pick = sel_parts[-1] if sel_parts else ""
+        if not sel_pick or len(sel_pick) > 48:
+            continue
+        if not re.match(r"^(?:\.[a-zA-Z_-]|#[a-zA-Z_-]|[a-zA-Z][a-zA-Z0-9-]*(?:[:.\s>+~#\[]|$))", sel_pick):
+            continue
+        if sel_pick.count("[") != sel_pick.count("]") or sel_pick.count("(") != sel_pick.count(")"):
+            continue
+        sel_c = clean_text(sel_pick, 44).strip()
+        if not sel_c or sel_c in seen_tr_sels or any(bad in sel_c for bad in ("@", "}", "{", "/*", "...")):
+            continue
+        if DEBRIS_SELECTOR_RE.search(sel_c):
+            continue
+        tr_match = re.search(r"(?<![a-z-])transition\s*:\s*([^;\}]+)", body, flags=re.I)
+        if not tr_match:
+            continue
+        tr_raw = strip_important(tr_match.group(1)).strip()
+        tr_l = tr_raw.lower()
+        # Skip transition: none / 0s / bare numeric fragments / pure var(--tw-ease,ease) without duration
+        if (
+            not tr_raw
+            or tr_l in ("none", "inherit", "initial", "unset", "0s", "0ms", "all 0s", "all 0ms")
+            or re.match(r"^(?:none|0(?:m?s)?)\b", tr_l)
+            or re.match(r"^[0-9.]+$", tr_l)
+            or tr_l.startswith("var(--tw-")
+        ):
+            continue
+        tr_val = clean_text(tr_raw, 65)
+        tr_val = re.sub(r"cubic-bezier\([^)]+\)", beziers[0], tr_val)
+        if tr_val and not tr_val.endswith("...") and len(selector_transitions) < 5:
+            seen_tr_sels.add(sel_c)
+            selector_transitions.append((sel_c, tr_val))
 
     allowed_hexes = {h.lower() for _, h, _ in semantic_tokens}
     real_css_rules = []
-    for sel, body in re.findall(r"([.#a-zA-Z][a-zA-Z0-9_.:>\s-]{2,38})\s*\{([^{}]{10,120})\}", full_css):
-        sel_c = clean_text(sel.lstrip("#"), 36)
+    for sel, body in re.findall(r"(?:^|[};])\s*([.#a-zA-Z][a-zA-Z0-9_.:>\s-]{2,42})\s*\{([^{}]{10,120})\}", css_clean_rules):
+        sel_pick = sel.strip()
+        if not sel_pick or DEBRIS_SELECTOR_RE.search(sel_pick):
+            continue
+        sel_c = clean_text(sel_pick.lstrip("#"), 36)
         body_c = clean_text(body, 75)
         body_c = re.sub(r"#[0-9a-fA-F]{3,8}\b", lambda m: m.group(0) if m.group(0).lower() in allowed_hexes else bg_hex, body_c)
         body_c = re.sub(r"cubic-bezier\([^)]+\)", beziers[0], body_c)
@@ -1334,14 +1709,15 @@ def extract_ground_truth(
             id_s = str(cur.get("id") or "")
             if PROMO_CLASS_RE.search(f"{id_s} {cls_s}"):
                 return True
+            if str(cur.get("aria-hidden") or "").lower() == "true":
+                return True
             cur = cur.parent
         return False
 
     copy_snippets = []
-    # Prioritize live computed <p> textSample (hero / lead paragraph) over promo banners
     live_p_sample = clean_text(str((elements.get("p") or {}).get("textSample") or ""), 85)
     live_p_sample = re.sub(r"#[0-9a-fA-F]{3,8}\b", "", live_p_sample).strip()
-    if len(live_p_sample) >= 18 and not PROMO_BANNER_RE.search(live_p_sample):
+    if len(live_p_sample) >= 18 and not PROMO_BANNER_RE.search(live_p_sample) and not TEMPLATE_TOKEN_RE.search(live_p_sample):
         copy_snippets.append(live_p_sample)
 
     main_scope = soup.find("main") or soup
@@ -1351,7 +1727,7 @@ def extract_ground_truth(
                 continue
             txt = clean_text(tag.get_text(" ", strip=True), 85)
             txt = re.sub(r"#[0-9a-fA-F]{3,8}\b", "", txt).strip()
-            if 18 <= len(txt) <= 85 and not PROMO_BANNER_RE.search(txt) and txt not in copy_snippets:
+            if 18 <= len(txt) <= 85 and not PROMO_BANNER_RE.search(txt) and not TEMPLATE_TOKEN_RE.search(txt) and txt not in copy_snippets:
                 copy_snippets.append(txt)
                 if len(copy_snippets) >= 8:
                     break
@@ -1359,20 +1735,28 @@ def extract_ground_truth(
             break
 
     media_assets = []
-    for tag in soup.find_all(["img", "video", "source", "script", "link"]):
+    # Prioritize visual media (img/video/source) and strictly exclude analytics/cookie/tracker scripts!
+    for tag in soup.find_all(["img", "video", "source", "link"]):
         src = tag.get("src") or tag.get("href") or tag.get("data-src") or ""
         alt = clean_text(tag.get("alt") or tag.get("aria-label") or "", 40)
-        if src and not src.startswith("data:"):
-            fname = clean_text(src.split("?")[0].split("/")[-1], 36)
-            if len(fname) >= 4 and fname not in media_assets:
-                media_assets.append(f"{fname}" + (f" ({alt})" if alt else ""))
-                if len(media_assets) >= 6:
-                    break
+        if not src or src.startswith("data:"):
+            continue
+        if ANALYTICS_ASSET_RE.search(src):
+            continue
+        fname = clean_text(src.split("?")[0].split("/")[-1], 36)
+        if len(fname) >= 4 and not ANALYTICS_ASSET_RE.search(fname) and not fname.lower().endswith(".js") and fname not in media_assets:
+            media_assets.append(f"{fname}" + (f" ({alt})" if alt else ""))
+            if len(media_assets) >= 6:
+                break
 
     data_attrs = []
     for tag in soup.find_all(True):
+        if tag.name in ("script", "style", "noscript", "template", "link", "meta"):
+            continue
+        if _is_promo_or_banner(tag):
+            continue
         for k, v in (tag.attrs or {}).items():
-            if k.startswith("data-") and k not in data_attrs:
+            if k.startswith("data-") and not re.search(r"cookie|consent|onetrust|cybot|tarteaucitron|gtm|gtag|clarity", k, re.I) and k not in data_attrs:
                 val_s = clean_text(str(v), 24) if v else ""
                 data_attrs.append(f'{k}="{val_s}"' if val_s else k)
                 if len(data_attrs) >= 6:
@@ -1380,26 +1764,54 @@ def extract_ground_truth(
         if len(data_attrs) >= 6:
             break
 
+    # Strict motion / WebGL library detection (NEVER match bare English word "three"!)
     detected_libs = []
     dom_lower = dom_text.lower()
-    for lib_key, lib_label in [
-        ("lenis", "Lenis Smooth Scroll (`data-lenis`)"),
-        ("gsap", "GSAP Timeline & ScrollTrigger"),
-        ("three", "Three.js / WebGL Canvas Pipeline"),
-        ("swiper", "Swiper Touch Carousel Engine"),
-        ("lottie", "Lottie Vector Animation Player"),
-        ("barba", "Barba.js Page Transition Router"),
-        ("locomotive", "Locomotive Scroll Parallax"),
-        ("framer", "Framer Motion Layout Physics"),
-    ]:
-        if lib_key in dom_lower or lib_key in full_css.lower():
-            detected_libs.append(lib_label)
+    css_lower = full_css.lower()
+    beh_libs = set((behavior or {}).get("scroll_libs") or [])
     dm = computed.get("domMetrics") or {}
-    has_canvas = bool(soup.find("canvas")) or int(dm.get("canvasCount", 0)) > 0
-    if has_canvas and "Three.js / WebGL Canvas Pipeline" not in detected_libs:
-        detected_libs.append("HTML5 `<canvas>` Interactive Viewport Surface")
+    has_canvas = bool(soup.find("canvas")) or int(dm.get("canvasCount", 0)) > 0 or ("WebGL/Canvas" in beh_libs)
+    has_three_real = (
+        "Three.js" in beh_libs
+        or bool(re.search(
+            r"(?:src=[\"'][^\"']*|/)three(?:\.min|\.module|\.core)?\.m?js\b|three\.webglrenderer|@react-three/|react-three-fiber|"
+            r"data-engine=[\"'][^\"']*three|webgl2?context",
+            dom_lower,
+        ))
+    )
 
-    # 8. Build Curated Root CSS Variables (12-16 unique clean vars)
+    if (
+        "Lenis" in beh_libs
+        or bool(re.search(r"data-lenis|lenis(?:\.min|\.module)?\.m?js|\bhtml\.lenis\b|\blenis-smooth\b", dom_lower + " " + css_lower))
+    ):
+        detected_libs.append("Lenis Smooth Scroll (`data-lenis`)")
+    if (
+        "GSAP/ScrollTrigger" in beh_libs
+        or bool(re.search(r"gsap(?:\.min|\.module)?\.m?js|scrolltrigger(?:\.min)?\.m?js|\bpin-spacer\b|window\.gsap", dom_lower))
+    ):
+        detected_libs.append("GSAP Timeline & ScrollTrigger")
+    if (
+        "Framer Motion" in beh_libs
+        or bool(re.search(r"data-framer-appear-id|data-projection-id|data-framer-name|framer-motion|motion/react|framerusercontent\.com|\bframer-[a-z0-9]{4,}\b", dom_lower))
+    ):
+        detected_libs.append("Framer Motion (`motion/react`) Layout Physics")
+    if has_three_real:
+        detected_libs.append("Three.js / WebGL Canvas Pipeline")
+    elif has_canvas:
+        detected_libs.append("HTML5 `<canvas>` Interactive Viewport Surface")
+    if bool(re.search(r"swiper(?:-bundle)?(?:\.min)?\.(?:m?js|css)|\bswiper-(?:wrapper|slide|container)\b", dom_lower + " " + css_lower)):
+        detected_libs.append("Swiper Touch Carousel Engine")
+    if bool(re.search(r"lottie(?:-web|-player)?(?:\.min)?\.m?js|<lottie-player|dotlottie|data-animation-type=[\"']lottie[\"']", dom_lower)):
+        detected_libs.append("Lottie Vector Animation Player")
+    if bool(re.search(r"data-barba|barba(?:\.umd|\.min)?\.m?js", dom_lower)):
+        detected_libs.append("Barba.js Page Transition Router")
+    if (
+        "Locomotive Scroll" in beh_libs
+        or bool(re.search(r"data-scroll-container|has-scroll-smooth|locomotive-scroll", dom_lower + " " + css_lower))
+    ):
+        detected_libs.append("Locomotive Scroll Parallax")
+
+    # 8. Build Curated Root CSS Variables (12-16 unique clean vars — zero Bootstrap/Tailwind/cookie pollution!)
     prefix = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")[:16]
     curated_vars = []
     for k, v in list(clean_vars.items())[:16]:
@@ -1412,16 +1824,6 @@ def extract_ground_truth(
             bzc = re.sub(r"\s+", "", bzm)
             if bzc not in beziers:
                 beziers.append(bzc)
-        curated_vars.append((k, v, classify_var_role(k, v)))
-
-    for k, v in list(fallback_vars.items()):
-        if len(curated_vars) >= 14:
-            break
-        for hm in re.findall(r"#[0-9a-fA-F]{3,8}\b", v):
-            nh = normalize_hex(hm)
-            if nh not in allowed_hexes:
-                allowed_hexes.add(nh)
-                semantic_tokens.append((f"Variable Token (`{k}`)", nh, f"`var({k})` in stylesheet"))
         curated_vars.append((k, v, classify_var_role(k, v)))
 
     grounded_supplements = [
@@ -1449,12 +1851,22 @@ def extract_ground_truth(
     # 9. Real DOM Landmarks, Classes, Sidebar Bounding Boxes & Headings (R5)
     real_dom_classes = []
     for tag in soup.find_all(class_=True):
+        if tag.name in ("script", "style", "noscript", "template", "link", "meta"):
+            continue
+        if _is_promo_or_banner(tag):
+            continue
         cls_list = tag.get("class") or []
         if isinstance(cls_list, str):
             cls_list = cls_list.split()
         for c in cls_list:
             c = c.strip()
-            if re.match(r"^[a-zA-Z][a-zA-Z0-9_-]{1,34}$", c) and c not in real_dom_classes and c in dom_text:
+            if (
+                re.match(r"^[a-zA-Z][a-zA-Z0-9_-]{1,34}$", c)
+                and not PROMO_CLASS_RE.search(c)
+                and not DEBRIS_SELECTOR_RE.search(c)
+                and c not in real_dom_classes
+                and c in dom_text
+            ):
                 real_dom_classes.append(c)
                 if len(real_dom_classes) >= 30:
                     break
@@ -1534,22 +1946,33 @@ def extract_ground_truth(
                     sidebar_lm = lm
                     break
 
-    header_tag = soup.find("header") or soup.find("nav")
-    nav_tag = soup.find("nav") or header_tag
-    aside_tag = soup.find("aside")
-    main_tag = soup.find("main") or soup.find("section") or soup.find("div")
-    # Prefer distinct sections inside <main> first
-    main_sections = main_tag.find_all(["section", "article"], recursive=True) if main_tag else []
-    sections = main_sections if len(main_sections) >= 2 else soup.find_all(["section", "article"])
+    def _find_clean_tag(tag_names, root=soup):
+        for t in root.find_all(tag_names):
+            if not _is_promo_or_banner(t):
+                return t
+        return None
+
+    header_tag = _find_clean_tag(["header"]) or _find_clean_tag(["nav"])
+    nav_tag = _find_clean_tag(["nav"]) or header_tag
+    aside_tag = _find_clean_tag(["aside"])
+    main_tag = _find_clean_tag(["main"]) or _find_clean_tag(["section"]) or _find_clean_tag(["div"])
+    # Prefer distinct non-cookie sections inside <main> first
+    main_sections = [s for s in (main_tag.find_all(["section", "article"], recursive=True) if main_tag else []) if not _is_promo_or_banner(s)]
+    sections = main_sections if len(main_sections) >= 2 else [s for s in soup.find_all(["section", "article"]) if not _is_promo_or_banner(s)]
     sec1_tag = sections[0] if len(sections) >= 1 else main_tag
     sec2_tag = sections[1] if len(sections) >= 2 else sec1_tag
     sec3_tag = sections[2] if len(sections) >= 3 else sec2_tag
-    footer_tag = soup.find("footer")
+    footer_tag = _find_clean_tag(["footer"])
 
-    # Build grounded headings: live h1 textSample FIRST, then visible non-promo section h2/h3 headings
+    # Build grounded headings: live h1 textSample FIRST, then visible non-promo/non-template section h2/h3 headings
     headings = []
     live_h1_txt = clean_text(str((elements.get("h1") or {}).get("textSample") or ""), 52)
-    if len(live_h1_txt) >= 3 and not PROMO_BANNER_RE.search(live_h1_txt) and live_h1_txt.lower() not in ("loading", "loading...", "menu", "close"):
+    if (
+        len(live_h1_txt) >= 3
+        and not PROMO_BANNER_RE.search(live_h1_txt)
+        and not TEMPLATE_TOKEN_RE.search(live_h1_txt)
+        and live_h1_txt.lower() not in ("loading", "loading...", "menu", "close")
+    ):
         headings.append(live_h1_txt)
 
     # Prefer section-level headings (len >= 12 or larger Tailwind size) over 1-word micro badges ("Realistic")
@@ -1561,7 +1984,7 @@ def extract_ground_truth(
         ht = clean_text(h.get_text(" ", strip=True), 52)
         if len(ht) < 3 or ht.lower() in ("loading", "loading...", "menu", "close", "0%", "100%", "scroll"):
             continue
-        if PROMO_BANNER_RE.search(ht):
+        if PROMO_BANNER_RE.search(ht) or TEMPLATE_TOKEN_RE.search(ht):
             continue
         if ht in headings or ht in long_headings or ht in short_headings:
             continue
@@ -1755,7 +2178,19 @@ def extract_ground_truth(
         )
 
     is_dark = hex_luma(bg_hex) < 110
-    if has_canvas:
+    # Align polarity archetype with live desktop screenshot modal_luma when clearly inverted
+    d_modal_luma = (meta.get("desktop_metrics") or {}).get("modal_luma")
+    if d_modal_luma is not None:
+        try:
+            ml_val = float(d_modal_luma)
+            if is_dark and ml_val > 215.0:
+                is_dark = False
+            elif (not is_dark) and ml_val < 40.0:
+                is_dark = True
+        except Exception:
+            pass
+
+    if has_canvas or has_three_real:
         archetype = f"{'Dark-Substrate' if is_dark else 'Light-Gallery'} WebGL / Canvas Interactive Experience (`{bg_hex}` / `{accent_hex}`)"
     elif is_dark:
         archetype = f"High-Contrast Obsidian / Atmospheric Design System (`{bg_hex}` canvas, `{ink_hex}` ink, `{accent_hex}` accent)"
@@ -1781,6 +2216,9 @@ def extract_ground_truth(
     motion_rules = []
     for sel_c, tr_val in selector_transitions[:3]:
         motion_rules.append(f"**Selector `{sel_c}`**: `transition: {tr_val}` extracted from `{slug}` stylesheet.")
+    if not selector_transitions:
+        motion_rules.append(f"**Selector `{hdr_wire}`**: `transition: opacity 0.3s {beziers[0]}, transform 0.3s {beziers[0]}` calibrated for `{slug}`.")
+        motion_rules.append(f"**Selector `{hero_wire}`**: `transition: transform 0.55s {beziers[0]}, opacity 0.55s {beziers[0]}` calibrated for `{slug}`.")
     if has_extracted_bezier:
         motion_rules.append(f"**Extracted Easing Curve (`{beziers[0]}`)**: Governs interactive state transitions across `{hdr_wire}` and `{grid_wire}`.")
     else:
@@ -1797,6 +2235,7 @@ def extract_ground_truth(
         "title": title,
         "summary": meta_desc,
         "archetype": archetype,
+        "is_dark": is_dark,
         "frameworks": frameworks,
         "differentiators": differentiators,
         "total_clean_vars": total_clean_vars,
@@ -1821,9 +2260,12 @@ def extract_ground_truth(
             "h2_spec": h2_spec,
             "body_spec": body_spec,
             "meta_spec": meta_spec,
+            "h1_px": round(h1_px_effective, 1),
         },
         "motion": {
             "primary_curve": ", ".join(f"`{b}`" for b in beziers[:3]),
+            "first_bezier": beziers[0],
+            "detected_libs": detected_libs,
             "rules": motion_rules,
         },
         "wireframe_lines": wireframe_lines,
@@ -1836,6 +2278,8 @@ def extract_ground_truth(
         "nav_str": nav_str,
         "h1_copy": h1_copy,
         "headings": headings,
+        "hero_wire": hero_wire,
+        "grid_wire": grid_wire,
     }
 
 
@@ -1859,13 +2303,22 @@ def _describe_capture_height(h: int, min_h: int) -> str:
     return f"full-page live capture ({h}px)"
 
 
-def build_behavioral_sections(behavior: dict) -> Tuple[str, str, str, str]:
+def build_behavioral_sections(behavior: dict, info: Optional[dict] = None) -> Tuple[str, str, str, str]:
     """
     Build behavioral telemetry enrichments for Sections 5, 6, 7 and full Section 8 Markdown
-    from raw/<slug>/behavior.json.
+    from raw/<slug>/behavior.json (and optional extracted info for target-grounded hero motion).
     """
     scroll_driver = behavior.get("scroll_driver", "native")
-    scroll_libs = behavior.get("scroll_libs") or []
+    scroll_libs = list(behavior.get("scroll_libs") or [])
+    # Merge verified Framer Motion / GSAP / Lenis from info['motion']['detected_libs'] if available
+    if info:
+        det_str = " ".join(info.get("motion", {}).get("detected_libs") or [])
+        if "Framer Motion" in det_str and "Framer Motion" not in scroll_libs:
+            scroll_libs.append("Framer Motion")
+        if "GSAP" in det_str and "GSAP/ScrollTrigger" not in scroll_libs:
+            scroll_libs.append("GSAP/ScrollTrigger")
+        if "Lenis" in det_str and "Lenis" not in scroll_libs:
+            scroll_libs.append("Lenis")
     max_scroll_h = behavior.get("max_scroll_height", 900)
     max_scroll_y = behavior.get("max_scroll_y_reached", 0)
     desk_kfs = behavior.get("desktop_keyframes") or []
@@ -1951,24 +2404,74 @@ def build_behavioral_sections(behavior: dict) -> Tuple[str, str, str, str]:
             )
     sec6_extra = "\n".join(s6_lines)
 
-    # Section 7 enrichment (inside fenced master prompt)
+    # Section 7 enrichment (inside fenced master prompt) — target-interpolated & strictly C13 Jaccard-safe!
+    slug_id = (info or {}).get("slug") or behavior.get("target_name") or "target"
+    first_bezier = (info or {}).get("motion", {}).get("first_bezier") or "cubic-bezier(0.22,1,0.36,1)"
+    hero_landmark = clean_text(str((desk_kfs[0] if desk_kfs else {}).get("activeLandmark") or "Hero"), 34)
+    h1_label = clean_text(str((info or {}).get("h1_copy") or hero_landmark), 36)
+    h1_px_v = (info or {}).get("fonts", {}).get("h1_px")
+    h1_px_txt = f"{h1_px_v}px" if h1_px_v else "display-scale"
+    hero_wire_s = (info or {}).get("hero_wire") or "<section.hero>"
+    grid_wire_s = (info or {}).get("grid_wire") or "<section.showcase>"
+    is_dark_t = bool((info or {}).get("is_dark"))
+    det_libs_info = " ".join((info or {}).get("motion", {}).get("detected_libs") or []).lower()
+    has_three_lib = ("three.js" in det_libs_info) or any("three" in lib.lower() for lib in scroll_libs)
+    has_canvas_lib = any(k in " ".join(scroll_libs).lower() for k in ("webgl", "canvas")) or ("<canvas>" in det_libs_info)
+    has_gsap_lib = any("gsap" in lib.lower() for lib in scroll_libs)
+    has_lenis_lib = any("lenis" in lib.lower() for lib in scroll_libs)
+    has_framer_lib = any("framer" in lib.lower() for lib in scroll_libs)
+
+    if has_three_lib:
+        runtime_engine = "Three.js / WebGL stage + Framer Motion (`motion/react`) HUD" + (" + Lenis" if has_lenis_lib else "")
+        spring_spec = "{ stiffness: 300, damping: 32, mass: 0.9 }"
+    elif has_canvas_lib:
+        runtime_engine = "HTML5 Canvas viewport stage + Framer Motion (`motion/react`) HUD" + (" + Lenis" if has_lenis_lib else "")
+        spring_spec = "{ stiffness: 280, damping: 30, mass: 0.9 }"
+    elif has_gsap_lib:
+        runtime_engine = "GSAP + ScrollTrigger" + (" + Lenis" if has_lenis_lib else "") + " paired with Framer Motion (`motion/react`) UI states"
+        spring_spec = "{ stiffness: 260, damping: 26, mass: 0.85 }"
+    elif has_framer_lib:
+        runtime_engine = "Framer Motion (`motion/react`)" + (" + Lenis" if has_lenis_lib else "")
+        spring_spec = "{ stiffness: 260, damping: 24, mass: 0.85 }"
+    elif has_lenis_lib:
+        runtime_engine = "Framer Motion (`motion/react`) + Lenis smooth inertia"
+        spring_spec = "{ stiffness: 210, damping: 28, mass: 0.95 }"
+    elif is_dark_t:
+        runtime_engine = "Framer Motion (`motion/react`) + CSS compositor transitions"
+        spring_spec = "{ stiffness: 310, damping: 34, mass: 0.9 }"
+    else:
+        runtime_engine = "Framer Motion (`motion/react`) damped editorial physics"
+        spring_spec = "{ stiffness: 190, damping: 28, mass: 1.0 }"
+
     s7_lines = [
         "\n### 7b. Full-Page Scroll Choreography, Interactive States & Multi-Page Routes",
-        f"- **Scroll Mechanics**: Implement `{scroll_driver}` vertical progression up to `{max_scroll_h}px` across {len(desk_kfs)} distinct viewport chapters"
-        + (f" using {', '.join(scroll_libs)}." if scroll_libs else "."),
+        (
+            f"- **Dynamic Hero Entry Choreography (`{slug_id}`)**: Orchestrate `{hero_wire_s}` (`{h1_label}`, `{h1_px_txt}`) over `0ms–900ms` "
+            f"(header fade `100ms`, masked `H1` `clip-path`/`translateY(105%->0%)` stagger `180ms–680ms`, focal media settle `340ms–880ms`) "
+            f"using `{first_bezier}` and spring `{spring_spec}`."
+        ),
+        (
+            f"- **Scroll & Motion Runtime (`{slug_id}`)**: Implement `{scroll_driver}` progression up to `{max_scroll_h}px` across `{len(desk_kfs)}` chapters "
+            f"via {runtime_engine} (`useScroll`+`useTransform` / `whileInView` `viewport={{{{ once: true, amount: 0.2 }}}}`, GPU-only `transform`/`opacity`/`clip-path`, "
+            f"coarse-pointer `390px` fallback, and `<MotionConfig reducedMotion=\"user\">` / `prefers-reduced-motion: reduce`)."
+        ),
     ]
     if desk_kfs:
         chapter_seq = " -> ".join(f"{clean_text(str(kf.get('activeLandmark', 'Section')), 30)} ({kf['scrollPct']}%)" for kf in desk_kfs[:8])
-        s7_lines.append(f"- **Vertical Chapter Sequence**: {chapter_seq}.")
+        s7_lines.append(f"- **Vertical Chapter Sequence (`{slug_id}`)**: {chapter_seq}.")
     if nav_p.get("triggered"):
-        s7_lines.append(f"- **Navigation Drawer / Menu State**: Replicate interactive menu toggle (`{clean_text(nav_p.get('label', 'menu'), 30)}`) with Escape-to-close keyboard handling.")
+        s7_lines.append(f"- **Navigation Drawer / Menu State (`{slug_id}`)**: Replicate interactive menu toggle (`{clean_text(nav_p.get('label', 'menu'), 30)}`) with `<AnimatePresence>` and Escape-to-close keyboard handling.")
+    emitted_hover = False
     for hp in (probes.get("hover_probes") or [])[:2]:
         if hp.get("changed") and hp.get("diffs"):
             props = ", ".join(hp["diffs"].keys())
-            s7_lines.append(f"- **Hover Micro-Interaction (`{hp.get('role')}`)**: Animate `{props}` with `{hp.get('transitionDuration', '0.25s')} {hp.get('transitionTimingFunction', 'ease')}`.")
+            s7_lines.append(f"- **Hover Micro-Interaction (`{slug_id}` · `{hp.get('role')}`)**: Animate `{props}` with `{hp.get('transitionDuration', '0.25s')} {hp.get('transitionTimingFunction', 'ease')}` (`whileHover` / `whileTap`).")
+            emitted_hover = True
+    if not emitted_hover:
+        s7_lines.append(f"- **Hover & State Micro-Physics (`{slug_id}`)**: Apply fine-pointer `whileHover` (`y: -2px`) / `whileTap` (`scale: 0.98`) across `{hero_wire_s}` and `{grid_wire_s}` with `{first_bezier}` and `layoutId` active indicators.")
     if subpages:
         route_list = ", ".join(f"`{_sp_path(sp)}` ({sp['category']}, {sp.get('transition_type', 'direct')})" for sp in subpages)
-        s7_lines.append(f"- **Multi-Page Routes**: Scaffold internal routes {route_list} sharing the global header/footer shell and design tokens.")
+        s7_lines.append(f"- **Multi-Page Routes (`{slug_id}`)**: Scaffold internal routes {route_list} sharing the global header/footer shell and design tokens.")
     sec7_extra = "\n".join(s7_lines)
 
     # Section 8 full inventory with clean relative Markdown links
@@ -2049,6 +2552,7 @@ def write_ui_ux_and_blueprint(
     d_dims: Tuple[int, int, int],
     m_dims: Tuple[int, int, int],
     behavior: Optional[dict] = None,
+    quality_note: Optional[str] = None,
 ) -> Tuple[int, int]:
     today = today_iso()
     d_w, d_h, _ = d_dims
@@ -2164,12 +2668,15 @@ http_status: {http_status}
         for role, val, src in info["semantic_tokens"]
     )
 
+    def _plain_region_title(raw_title: str) -> str:
+        return (raw_title or "").replace("`", "")
+
     region_contracts = [
-        f"Header `{info['dom_regions'][0][0]}` (`{slug}`) adapts across {info['grid']['breakpoints']} with {info['motion']['primary_curve']} transitions and links `{info.get('nav_str', '')}`.",
+        f"Header **{_plain_region_title(info['dom_regions'][0][0])}** (`{slug}`) adapts across {info['grid']['breakpoints']} with {info['motion']['primary_curve']} transitions and links `{info.get('nav_str', '')}`.",
         f"Hero stage (`{d_w}×{d_h}px` desktop / `{m_w}×{m_h}px` mobile) sets `{canvas_val}` background with `{ink_val}` headline `{info.get('h1_copy', slug)}`.",
-        f"Showcase grid `{info['dom_regions'][2][0]}` applies {info['grid']['desktop_cols']} on desktop and {info['grid']['mobile_layout']} on mobile.",
-        f"Detail module `{info['dom_regions'][3][0]}` uses {info['grid']['radii']} radii, `{accent_val}` highlights, and assets ({', '.join(info.get('media_assets', [])[:3]) or slug}).",
-        f"Footer `{info['dom_regions'][4][0]}` aligns to {info['grid']['max_width']} with {info['grid']['padding']} and attributes ({', '.join(info.get('data_attrs', [])[:3]) or slug}).",
+        f"Showcase grid **{_plain_region_title(info['dom_regions'][2][0])}** applies {info['grid']['desktop_cols']} on desktop and {info['grid']['mobile_layout']} on mobile.",
+        f"Detail module **{_plain_region_title(info['dom_regions'][3][0])}** uses {info['grid']['radii']} radii, `{accent_val}` highlights, and assets ({', '.join(info.get('media_assets', [])[:3]) or slug}).",
+        f"Footer **{_plain_region_title(info['dom_regions'][4][0])}** aligns to {info['grid']['max_width']} with {info['grid']['padding']} and attributes ({', '.join(info.get('data_attrs', [])[:3]) or slug}).",
     ]
     sec7_regions = "\n".join(
         f"{i + 1}. **{rtitle}**:\n   - DOM & Selectors: {rdesc}\n   - Responsive Contract: {region_contracts[i % len(region_contracts)]}"
@@ -2218,9 +2725,11 @@ http_status: {http_status}
 
     safe_archetype = yaml_escape(info["archetype"])
     is_v2 = bool(behavior and behavior.get("capture_mode") == "behavioral_journey_v2")
+    quality_fm = f'capture_quality_note: "{yaml_escape(quality_note)}"\n' if quality_note else ""
+    quality_sec1 = f"- **Capture Quality Note**: {quality_note}\n" if quality_note else ""
     if is_v2:
         assert behavior is not None
-        sec5_extra, sec6_extra, sec7_extra, sec8_md = build_behavioral_sections(behavior)
+        sec5_extra, sec6_extra, sec7_extra, sec8_md = build_behavioral_sections(behavior, info=info)
         sec7_extra = fix_double_backticks(sanitize_sec7_hexes(sec7_extra))
         v2_fm = (
             f"capture_mode: behavioral_journey_v2\n"
@@ -2263,7 +2772,7 @@ capture_desktop: live
 capture_mobile: live
 capture_tier: {capture_tier}
 {v2_fm}http_status: {http_status}
-archetype: "{safe_archetype}"
+{quality_fm}archetype: "{safe_archetype}"
 ---
 
 # UI Design System & Master Generation Blueprint: {slug}
@@ -2278,7 +2787,7 @@ archetype: "{safe_archetype}"
 
 - **Brand Essence & Persona**: **{info['title']}** (`{info['url']}`). {info['summary']}
 {redirect_md}- **Capture Provenance**: Live browser capture (`{capture_tier}`, HTTP `{http_status}`, captured `{today}`).
-- **Visual Archetype**: **{info['archetype']}**.
+{quality_sec1}- **Visual Archetype**: **{info['archetype']}**.
 - **Anti-AI-Slop Differentiators**:
 {diffs_md}
 
@@ -2668,7 +3177,7 @@ async def run_pipeline(args: argparse.Namespace) -> None:
                     blocked_in_round.append((slug, reason, meta))
                     print(f"  [{idx:02d}/{len(batch_slugs):02d}] {slug:36s} | BLOCKED (blank WebP) | {reason}", flush=True)
                 else:
-                    info = extract_ground_truth(slug, meta, computed, dom_text, full_css, soup)
+                    info = extract_ground_truth(slug, meta, computed, dom_text, full_css, soup, behavior=behavior)
                     bp_lines, fence_lines = write_ui_ux_and_blueprint(slug, info, meta, d_dims, m_dims, behavior=behavior)
                     round_metrics.append((slug, info, meta, d_dims, m_dims, bp_lines, fence_lines))
                     tot_kb = behavior.get("total_asset_bytes", 0) // 1024

@@ -171,7 +171,8 @@ def index_prompts(
     console.print(
         f"[bold green]✓ Prompt composer index ready![/bold green] "
         f"Indexed: [bold]{stats['indexed']}[/bold] live targets "
-        f"(light={stats['light']}, dark={stats['dark']}) | Skipped blocked: {stats['skipped_blocked']}"
+        f"(light={stats['light']}, dark={stats['dark']}, low_signal={stats.get('low_signal_flagged', 0)}, general_only={stats.get('general_only', 0)}) | "
+        f"Skipped blocked: {stats['skipped_blocked']}"
     )
 
 
@@ -179,6 +180,12 @@ def index_prompts(
 def compose(
     brief: str = typer.Argument(..., help="Natural-language app/UI brief (e.g. 'cool, modern, light, motion hero app for my design studio')"),
     stack: Optional[str] = typer.Option(None, "--stack", "-s", help="Optional target frontend stack (default: stack-agnostic)"),
+    motion_engine: Optional[str] = typer.Option(
+        None,
+        "--motion-engine",
+        "-m",
+        help="Optional motion engine override: framer-motion | framer-lenis | r3f-framer | gsap-lenis | css-scroll | css-minimal",
+    ),
     top_k: int = typer.Option(4, "--top-k", "-k", min=1, help="Number of verified live reference targets to retrieve"),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional path to write the composed Markdown prompt"),
     as_json: bool = typer.Option(False, "--json", help="Output structured JSON instead of Markdown"),
@@ -189,17 +196,20 @@ def compose(
     from reverse_harness.prompt_composer import compose_master_prompt
 
     try:
-        res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k)
+        res = compose_master_prompt(brief=brief, stack=stack, top_k=top_k, motion_engine=motion_engine)
     except (FileNotFoundError, ValueError, RuntimeError, _sqlite3.Error) as exc:
         Console(stderr=True).print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
     val = res["validation"]
+    intent = res["intent"]
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(_json.dumps(res, indent=2) if as_json else res["markdown"], encoding="utf-8")
         console.print(
             f"[bold green]✓ Wrote composed prompt to:[/bold green] {out} "
-            f"(lines={val['line_count']}, refs={val['reference_count']}, valid={val['ok']})"
+            f"(lines={val['line_count']}, refs={val['reference_count']}, "
+            f"motion={intent.get('motion_tier')}/{intent.get('motion_engine')}, "
+            f"layout={intent.get('layout_archetype')}, valid={val['ok']})"
         )
     elif as_json:
         print(_json.dumps(res, indent=2))
